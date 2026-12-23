@@ -1,0 +1,190 @@
+# Versão 1.0: cadastro guiado, mapa e histórico
+
+23/12/2026. Status: planejado. O protótipo foi testado em dois computadores.
+
+O app mostra só as entradas USB que a pessoa cadastrou, com o nome que ela deu, diz o que já funcionou em cada uma e guarda as falhas. Funciona sem administrador, em português e inglês. Bloqueio com senha fica fora desta versão.
+
+São 6 tarefas, nesta ordem. Cole uma por vez no Claude Code. Cada uma compila, pode ser testada sozinha e termina sem commit.
+
+## O que o protótipo provou
+
+| | PC de mesa | Notebook |
+| --- | --- | --- |
+| Entradas reais | 9 | 3, segundo o Igor |
+| `listar` mostrou | 16 | 6 |
+| Entradas identificadas ao plugar | 9 de 9 | 3 de 3 |
+| Par 2.0/3.x informado pela placa | Falta em uma entrada | Completo |
+| Marca de USB-C | Errada: o PC não tem nenhuma | Presente em duas portas |
+
+- A lista do Windows traz entradas que não existem. Só vale o que a pessoa plugou ou nomeou.
+- Uma entrada 3.x pode vir dividida em duas portas sem ligação entre elas. No PC de mesa, as portas 1 e 4 da controladora `PCI(0201)` são a mesma entrada.
+- Dispositivos internos podem aparecer como entrada (controle RGB `048D:5702` no PC de mesa).
+- `Flags` da leitura `EX_V2`: `3` = dispositivo 3.x ligado em 3.x; `2` = dispositivo 3.x ligado em velocidade 2.0.
+- Ainda não vimos uma falha real (status 2 a 5). As regras de falha são testadas com dados simulados.
+
+## Decisões de design
+
+| Ponto | Decisão | Por quê |
+| --- | --- | --- |
+| Interface | Win32 puro: janela com ListView agrupada por local, TaskDialog para perguntas | Mesma regra do KeyPause, e leitor de tela e teclado já funcionam |
+| Entrada | Um conjunto de portas (identificador do protótipo), com nome e local dados pela pessoa | Resolve a entrada dividida e as fantasmas |
+| Tipo | 2.0 ou 3.x vem da leitura. USB-C é uma caixa que a pessoa confirma, já marcada conforme a placa | A marca da placa errou no PC de mesa |
+| Regras | Em `src/motor.rs`, sem nada do Windows. Recebe leituras com horário e devolve eventos | `cargo test` roda no Fedora |
+| Leitura | Ao receber `WM_DEVICECHANGE`, ler a cada 250 ms por 5 s. Durante cadastro e teste, ler a cada 250 ms o tempo todo. Fora disso, não ler | Pega quedas rápidas sem consultar o USB o dia inteiro |
+| Segundo plano | Fechar a janela deixa o app na bandeja. "Sair" fica no menu | Falha que vai e volta só aparece se o app estiver aberto |
+| Dados | Dois arquivos de texto com campos separados por tabulação em `%LOCALAPPDATA%\Coisa de Dev Apps\UsbPortas\` | Sem dependência nova. Nada sai do computador |
+| Dependências | Só o crate `windows` e o `embed-resource`, como no KeyPause | |
+
+## Textos que o app pode usar
+
+| Situação | Texto |
+| --- | --- |
+| Conectou | Funcionou com {dispositivo}, {data} |
+| Status 2 a 5 | Falhou com {dispositivo}, {data}. Pode ser a entrada, o cabo ou o dispositivo |
+| Teste sem reação em 15 s | Não reagiu. Alguns aparelhos só usam a energia e nunca aparecem aqui, como certas caixas de som |
+| Cadastrada, sem registro | Ainda não testada |
+| Regra de defeito cumprida | Provável defeito nesta entrada |
+
+Nunca usar "funcionando" para uma entrada vazia, nem nota ou porcentagem de saúde.
+
+## Tarefa 1: separar o motor
+
+```text
+Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 1.
+
+1. Crie src/lib.rs com os módulos portas, leitura (só Windows) e motor. Mova
+   os comandos listar e vigiar para src/bin/diagnostico.rs, com o mesmo
+   comportamento de hoje.
+2. Acrescente a Porta os Flags da leitura EX_V2.
+3. Em src/motor.rs, sem nada do Windows, compare leituras seguidas (horário +
+   portas) e devolva eventos: Conectou, Falhou, Desconectou e QuedaRapida.
+   QuedaRapida: o mesmo VID:PID some e volta na mesma porta em até 2 s.
+   O status 9 (reconhecendo) é passageiro e não gera evento.
+4. Em Conectou, informe se o dispositivo é 3.x ligado em velocidade 2.0.
+5. Testes com dados simulados, incluindo: a queda rápida vista no PC de mesa
+   (some às 15:16:07.787, volta às 15:16:08.585, some às 15:16:08.836), uma
+   falha com status 2 e um dispositivo 3.0 em porta 2.0.
+
+Rode cargo test e o build de release para Windows. Não faça commit.
+```
+
+**Conferir:** `diagnostico.exe listar` mostra a mesma saída de antes.
+
+## Tarefa 2: guardar entradas e histórico
+
+```text
+Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 2.
+
+1. Crie src/dados.rs. A pasta entra como parâmetro, para testar no Linux.
+2. entradas.tsv: uma linha por entrada, com id próprio, nome, local (frente,
+   atrás, lateral, outro), se é USB-C e a lista de portas. Uma porta pertence
+   a no máximo uma entrada.
+3. historico.tsv: só acrescenta linhas, com data e hora, id da entrada, evento,
+   VID:PID e nome do dispositivo.
+4. Troque tabulação e quebra de linha por espaço em todo texto gravado.
+5. Grave entradas.tsv em arquivo temporário e renomeie, para não perder o
+   cadastro se o app fechar no meio.
+6. Linha inválida é ignorada na leitura, sem apagar o arquivo.
+7. Em src/motor.rs, regra de provável defeito: o mesmo VID:PID falhou 2 vezes
+   ou mais nesta entrada nos últimos 30 dias, não funcionou nela depois da
+   última falha e funcionou em outra entrada no mesmo período.
+
+Testes para gravar e ler, linha inválida e cada condição da regra de defeito.
+Não faça commit.
+```
+
+## Tarefa 3: janela e cadastro guiado
+
+```text
+Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 3. Use
+../keyboard_lock/src/win.rs como referência de estilo: textos PT/EN, DPI,
+ícones e instância única.
+
+1. src/main.rs vira o app com janela, sem console. A janela tem uma ListView
+   agrupada por local, com colunas Entrada, Tipo, Agora e Último resultado, e
+   os botões "Cadastrar entradas" e "Testar entrada".
+2. Sem cadastro, a janela abre no convite para cadastrar.
+3. Cadastro: peça para desconectar tudo, menos teclado e mouse, e ejetar HDs
+   antes. Depois peça para plugar um pendrive em uma entrada. Quando uma porta
+   mudar, mostre "Achei esta entrada" e peça nome, local e se é USB-C. Repita
+   até a pessoa concluir.
+4. Vigie também as portas marcadas como internas: a placa pode errar.
+5. Se a porta já pertence a uma entrada, avise qual é e não crie outra.
+6. No fim, para teclado e mouse, ofereça nomear a entrada em que estão, sem
+   desconectar nada. Não ofereça os outros dispositivos já conectados.
+7. Fora do cadastro, se algo for plugado em uma porta sem cadastro, pergunte:
+   "É uma entrada nova ou uma já cadastrada?". Se for já cadastrada, acrescente
+   a porta a ela. É assim que a entrada dividida do PC de mesa se completa.
+8. Permita renomear e remover uma entrada.
+9. Faça a leitura USB em outra thread. A janela nunca pode travar.
+
+Tudo deve funcionar pelo teclado. Não faça commit.
+```
+
+**Conferir no PC de mesa:** as 9 entradas cadastradas, sem fantasmas. Ao plugar o mouse na azul da frente, o app pergunta se ela já existe e junta as duas portas.
+
+## Tarefa 4: teste e histórico
+
+```text
+Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 4.
+
+1. "Testar entrada": a pessoa escolhe a entrada e pluga algo em até 15 s. Use
+   os textos da tabela do plano. Se plugar em outra entrada, diga em qual foi.
+2. Grave no histórico os eventos de entradas cadastradas, dentro e fora do teste.
+3. Ao abrir uma entrada, mostre as últimas 20 linhas do histórico e quantas
+   quedas rápidas houve em 7 dias. Explique que tirar o dispositivo devagar
+   também pode causar uma queda rápida.
+4. Aplique a regra de provável defeito da Tarefa 2.
+5. Se um dispositivo 3.x ligar em velocidade 2.0, avise na janela e sugira as
+   entradas 3.x cadastradas que estão livres.
+6. Botão para apagar o histórico, com confirmação.
+
+Não faça commit.
+```
+
+**Conferir:** plugar o pendrive azul numa entrada preta da frente mostra a sugestão de entrada mais rápida.
+
+## Tarefa 5: bandeja
+
+```text
+Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 5. Siga a
+bandeja do KeyPause em ../keyboard_lock/src/win.rs.
+
+1. Fechar a janela mantém o app na bandeja. Na primeira vez, avise com um balão.
+2. Menu: Abrir, Ajuda e sobre, Sair. O ícone volta se o Explorer reiniciar.
+3. Com o app na bandeja, leia o USB só depois de WM_DEVICECHANGE, a cada 250 ms
+   por 5 s.
+4. Avise com um balão quando uma entrada cadastrada falhar, no máximo uma vez
+   por entrada a cada 10 minutos.
+
+Não faça commit.
+```
+
+**Conferir:** com o app parado na bandeja, o uso de CPU fica em 0% no Gerenciador de Tarefas.
+
+## Tarefa 6: loja
+
+Depende do nome do app.
+
+```text
+Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 6.
+
+1. Copie de ../keyboard_lock a licença de teste (trial_expired) e a pasta
+   packaging, e adapte para este app. Não altere nada em keyboard_lock.
+2. No AppxManifest, declare só runFullTrust, sem allowElevation e sem serviço.
+3. Inclua a inicialização com o Windows (windows.startupTask), desligada por
+   padrão. A pessoa liga nas Configurações do Windows.
+4. Escreva PRIVACY.md e PRIVACY.pt-BR.md: nomes e histórico ficam só no
+   computador e nada é enviado.
+
+Não faça commit.
+```
+
+## Quando a 1.0 está pronta
+
+- [ ] PC de mesa: 9 entradas cadastradas, sem fantasmas
+- [ ] Notebook: todas as entradas cadastradas
+- [ ] O cadastro continua certo depois de reiniciar
+- [ ] Uma pessoa que não é da área faz o cadastro sem ajuda
+- [ ] Funciona sem administrador
+- [ ] Aprovada na Microsoft Store
