@@ -9,6 +9,8 @@ pub struct Porta {
     pub local: String,
     pub conexao: Result<Conexao, String>,
     pub protocolos: Result<u32, String>,
+    /// `Flags` da leitura EX_V2. `None` se ela falhou; o erro está em `protocolos`.
+    pub flags: Option<u32>,
     pub conector: Result<Conector, String>,
     pub dispositivo: Option<String>,
     /// Valores originais, para `--bruto`.
@@ -193,6 +195,7 @@ mod tests {
             local: format!("{hub}#USB({numero})"),
             conexao: Ok(Conexao { status: 0, vid: 0, pid: 0 }),
             protocolos: Ok(protocolos),
+            flags: Some(0),
             conector: Ok(Conector {
                 propriedades,
                 companheiras: par.iter().map(|(h, n)| (normalizar_hub(h), *n)).collect(),

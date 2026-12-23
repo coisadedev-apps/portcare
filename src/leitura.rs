@@ -121,7 +121,10 @@ fn ler_hub(link: &str, leitura: &mut Leitura) -> Result<(), String> {
     for numero in 1..=u32::from(total) {
         let mut bruto = Vec::new();
         let conexao = ler_conexao(&hub, numero, &mut bruto);
-        let protocolos = ler_protocolos(&hub, numero, &mut bruto);
+        let (protocolos, flags) = match ler_protocolos(&hub, numero, &mut bruto) {
+            Ok((protocolos, flags)) => (Ok(protocolos), Some(flags)),
+            Err(erro) => (Err(erro), None),
+        };
         let conector = ler_conector(&hub, link, numero, &mut bruto);
         let dispositivo = match &conexao {
             Ok(c) if c.status != 0 => filhos.iter().find(|(p, _)| *p == numero).and_then(|(_, d)| nome(*d)),
@@ -133,6 +136,7 @@ fn ler_hub(link: &str, leitura: &mut Leitura) -> Result<(), String> {
             local: format!("{local}#USB({numero})"),
             conexao,
             protocolos,
+            flags,
             conector,
             dispositivo,
             bruto,
@@ -176,7 +180,8 @@ fn ler_conexao(hub: &Hub, numero: u32, bruto: &mut Vec<String>) -> Result<Conexa
     Ok(Conexao { status, vid: d.idVendor, pid: d.idProduct })
 }
 
-fn ler_protocolos(hub: &Hub, numero: u32, bruto: &mut Vec<String>) -> Result<u32, String> {
+/// Protocolos da porta e `Flags`.
+fn ler_protocolos(hub: &Hub, numero: u32, bruto: &mut Vec<String>) -> Result<(u32, u32), String> {
     let mut dados = USB_NODE_CONNECTION_INFORMATION_EX_V2 {
         ConnectionIndex: numero,
         Length: size_of::<USB_NODE_CONNECTION_INFORMATION_EX_V2>() as u32,
@@ -193,7 +198,7 @@ fn ler_protocolos(hub: &Hub, numero: u32, bruto: &mut Vec<String>) -> Result<u32
     bruto.push(format!(
         "CONNECTION_INFORMATION_EX_V2: SupportedUsbProtocols=0x{protocolos:08X} Flags=0x{flags:08X}"
     ));
-    Ok(protocolos)
+    Ok((protocolos, flags))
 }
 
 fn ler_conector(hub: &Hub, link: &str, numero: u32, bruto: &mut Vec<String>) -> Result<Conector, String> {

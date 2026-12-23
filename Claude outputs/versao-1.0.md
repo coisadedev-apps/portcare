@@ -20,12 +20,14 @@ São 6 tarefas, nesta ordem. Cole uma por vez no Claude Code. Cada uma compila, 
 - Uma entrada 3.x pode vir dividida em duas portas sem ligação entre elas. No PC de mesa, as portas 1 e 4 da controladora `PCI(0201)` são a mesma entrada.
 - Dispositivos internos podem aparecer como entrada (controle RGB `048D:5702` no PC de mesa).
 - `Flags` da leitura `EX_V2`: `3` = dispositivo 3.x ligado em 3.x; `2` = dispositivo 3.x ligado em velocidade 2.0.
+- Quando o Windows não reconhece o dispositivo, o VID:PID vem zerado: ele não diz qual aparelho falhou.
 - Ainda não vimos uma falha real (status 2 a 5). As regras de falha são testadas com dados simulados.
 
 ## Decisões de design
 
 | Ponto | Decisão | Por quê |
 | --- | --- | --- |
+| Quem falhou | VID zero é "não identificado" e nunca é comparado com outro. No teste guiado, depois de uma falha ou de não reagir, o app pergunta qual dispositivo foi plugado | Dois aparelhos diferentes não podem parecer o mesmo, e uma entrada morta não gera nenhum evento |
 | Interface | Win32 puro: janela com ListView agrupada por local, TaskDialog para perguntas | Mesma regra do KeyPause, e leitor de tela e teclado já funcionam |
 | Entrada | Um conjunto de portas (identificador do protótipo), com nome e local dados pela pessoa | Resolve a entrada dividida e as fantasmas |
 | Tipo | 2.0 ou 3.x vem da leitura. USB-C é uma caixa que a pessoa confirma, já marcada conforme a placa | A marca da placa errou no PC de mesa |
@@ -40,7 +42,8 @@ São 6 tarefas, nesta ordem. Cole uma por vez no Claude Code. Cada uma compila, 
 | Situação | Texto |
 | --- | --- |
 | Conectou | Funcionou com {dispositivo}, {data} |
-| Status 2 a 5 | Falhou com {dispositivo}, {data}. Pode ser a entrada, o cabo ou o dispositivo |
+| Status 2 a 5, dispositivo não identificado | Algo falhou nesta entrada, {data}. O Windows não reconheceu o dispositivo |
+| Status 2 a 5, dispositivo informado pela pessoa | Falhou com {dispositivo}, {data}. Pode ser a entrada, o cabo ou o dispositivo |
 | Teste sem reação em 15 s | Não reagiu. Alguns aparelhos só usam a energia e nunca aparecem aqui, como certas caixas de som |
 | Cadastrada, sem registro | Ainda não testada |
 | Regra de defeito cumprida | Provável defeito nesta entrada |
@@ -48,6 +51,8 @@ São 6 tarefas, nesta ordem. Cole uma por vez no Claude Code. Cada uma compila, 
 Nunca usar "funcionando" para uma entrada vazia, nem nota ou porcentagem de saúde.
 
 ## Tarefa 1: separar o motor
+
+Feita em 23/12/2026. Falta conferir `diagnostico.exe listar` no Windows, junto com a Tarefa 3.
 
 ```text
 Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 1.
@@ -80,16 +85,23 @@ Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 2.
    atrás, lateral, outro), se é USB-C e a lista de portas. Uma porta pertence
    a no máximo uma entrada.
 3. historico.tsv: só acrescenta linhas, com data e hora, id da entrada, evento,
-   VID:PID e nome do dispositivo.
+   VID:PID, nome do dispositivo e origem (lido pelo Windows ou informado pela
+   pessoa). Além dos eventos do motor, existe o evento NaoReagiu, que só o
+   teste guiado grava.
 4. Troque tabulação e quebra de linha por espaço em todo texto gravado.
 5. Grave entradas.tsv em arquivo temporário e renomeie, para não perder o
    cadastro se o app fechar no meio.
 6. Linha inválida é ignorada na leitura, sem apagar o arquivo.
-7. Em src/motor.rs, regra de provável defeito: o mesmo VID:PID falhou 2 vezes
-   ou mais nesta entrada nos últimos 30 dias, não funcionou nela depois da
-   última falha e funcionou em outra entrada no mesmo período.
+7. Regra de provável defeito, sobre o histórico: o mesmo VID:PID teve 2 ou mais
+   Falhou ou NaoReagiu nesta entrada nos últimos 30 dias, não funcionou nela
+   depois do último e funcionou em outra entrada no mesmo período. Linhas com
+   VID zero são guardadas, mas não entram na regra.
+8. Queda rápida entre as duas metades: se a entrada tem duas portas e o mesmo
+   VID:PID sai de uma e conecta na outra em até 2 s, também é QuedaRapida. É o
+   caso do dispositivo 3.x que cai para 2.0.
 
-Testes para gravar e ler, linha inválida e cada condição da regra de defeito.
+Testes para gravar e ler, linha inválida, cada condição da regra de defeito
+(inclusive VID zero) e a queda entre as duas metades.
 Não faça commit.
 ```
 
@@ -130,6 +142,9 @@ Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 4.
 
 1. "Testar entrada": a pessoa escolhe a entrada e pluga algo em até 15 s. Use
    os textos da tabela do plano. Se plugar em outra entrada, diga em qual foi.
+   Se falhar ou não reagir, pergunte qual dispositivo foi plugado: os que já
+   funcionaram neste computador, "Outro" ou "Não sei". Só grave o VID:PID se a
+   pessoa escolher um da lista, com origem "informado".
 2. Grave no histórico os eventos de entradas cadastradas, dentro e fora do teste.
 3. Ao abrir uma entrada, mostre as últimas 20 linhas do histórico e quantas
    quedas rápidas houve em 7 dias. Explique que tirar o dispositivo devagar
@@ -152,10 +167,13 @@ bandeja do KeyPause em ../keyboard_lock/src/win.rs.
 
 1. Fechar a janela mantém o app na bandeja. Na primeira vez, avise com um balão.
 2. Menu: Abrir, Ajuda e sobre, Sair. O ícone volta se o Explorer reiniciar.
-3. Com o app na bandeja, leia o USB só depois de WM_DEVICECHANGE, a cada 250 ms
-   por 5 s.
+3. Faça uma leitura assim que o app abrir: a primeira é só o ponto de partida
+   e não gera eventos. Depois, na bandeja, leia só após WM_DEVICECHANGE, a cada
+   250 ms por 5 s.
 4. Avise com um balão quando uma entrada cadastrada falhar, no máximo uma vez
-   por entrada a cada 10 minutos.
+   por entrada a cada 10 minutos. O balão convida a testar a entrada.
+5. Ao voltar da suspensão, ignore quedas rápidas e falhas por 10 s: o Windows
+   reconecta tudo sozinho.
 
 Não faça commit.
 ```
