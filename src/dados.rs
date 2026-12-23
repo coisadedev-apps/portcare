@@ -52,17 +52,24 @@ pub fn novo_id(agora: SystemTime, entradas: &[Entrada]) -> u64 {
     milissegundos(agora).max(maior + 1)
 }
 
-/// Arquivo que ainda não existe é cadastro vazio. Em caso de erro, não grave por cima.
-pub fn ler_entradas(pasta: &Path) -> io::Result<Vec<Entrada>> {
+/// Devolve também se havia linha inválida. Ela sumiria na próxima gravação, então o arquivo é
+/// copiado antes para `entradas.bak`. Arquivo que ainda não existe é cadastro vazio.
+/// Em caso de erro, inclusive na cópia, não grave por cima.
+pub fn ler_entradas(pasta: &Path) -> io::Result<(Vec<Entrada>, bool)> {
+    let texto = ler_arquivo(&pasta.join(ENTRADAS))?;
     let mut entradas = Vec::new();
-    for linha in ler_arquivo(&pasta.join(ENTRADAS))?.lines() {
-        if let Some(entrada) = Entrada::da_linha(linha)
-            && cabe(&entradas, &entrada)
-        {
-            entradas.push(entrada);
+    // Byte estragado dentro de um nome: a linha ainda serve, mas o original se perderia.
+    let mut invalida = texto.contains(char::REPLACEMENT_CHARACTER);
+    for linha in texto.lines().filter(|l| !l.is_empty()) {
+        match Entrada::da_linha(linha) {
+            Some(entrada) if cabe(&entradas, &entrada) => entradas.push(entrada),
+            _ => invalida = true,
         }
     }
-    Ok(entradas)
+    if invalida {
+        fs::copy(pasta.join(ENTRADAS), pasta.join("entradas.bak"))?;
+    }
+    Ok((entradas, invalida))
 }
 
 pub fn gravar_entradas(pasta: &Path, entradas: &[Entrada]) -> io::Result<()> {
@@ -247,7 +254,7 @@ mod tests {
     #[test]
     fn grava_e_le_entradas() {
         let p = pasta("entradas");
-        assert_eq!(ler_entradas(&p).unwrap(), []);
+        assert_eq!(ler_entradas(&p).unwrap(), (vec![], false));
         gravar_entradas(&p, &[entrada(9, "velha", &["X"])]).unwrap();
 
         let mut entradas = vec![entrada(1, "azul\tda\r\nfrente", &["A#USB(1)", "A#USB(4)"])];
@@ -256,7 +263,8 @@ mod tests {
         }
         gravar_entradas(&p, &entradas).unwrap();
         entradas[0].nome = "azul da  frente".into();
-        assert_eq!(ler_entradas(&p).unwrap(), entradas);
+        assert_eq!(ler_entradas(&p).unwrap(), (entradas, false));
+        assert!(!p.join("entradas.bak").exists());
         assert!(!p.join("entradas.tmp").exists());
         fs::remove_dir_all(p).unwrap();
     }
@@ -270,7 +278,7 @@ mod tests {
         {
             assert!(gravar_entradas(&p, &[boa[0].clone(), ruim]).is_err());
         }
-        assert_eq!(ler_entradas(&p).unwrap(), boa);
+        assert_eq!(ler_entradas(&p).unwrap().0, boa);
         fs::remove_dir_all(p).unwrap();
     }
 
@@ -281,8 +289,14 @@ mod tests {
         let texto = b"lixo\n\n1\ta\tatras\ttrue\tX\nx\tb\tatras\ttrue\tY\n2\tb\tteto\ttrue\tY\n2\tb\tatras\ttrue\n\
             2\tb\tatras\ttrue\t\n3\t\xFF\tatras\ttalvez\tY\n4\tporta repetida\tatras\ttrue\tX\n5\tc\tatras\ttrue\tZ\r\n";
         fs::write(p.join(ENTRADAS), texto).unwrap();
-        assert_eq!(ler_entradas(&p).unwrap(), [entrada(1, "a", &["X"]), entrada(5, "c", &["Z"])]);
+        let (entradas, invalida) = ler_entradas(&p).unwrap();
+        assert_eq!(entradas, [entrada(1, "a", &["X"]), entrada(5, "c", &["Z"])]);
+        assert!(invalida);
         assert_eq!(fs::read(p.join(ENTRADAS)).unwrap(), texto);
+        // A cópia sobrevive à gravação que descarta as linhas ruins.
+        gravar_entradas(&p, &entradas).unwrap();
+        assert_eq!(fs::read(p.join("entradas.bak")).unwrap(), texto);
+        assert!(!ler_entradas(&p).unwrap().1);
 
         let bom = registro(Tipo::Desconectou, None, Origem::Lido);
         // Horário inválido, evento desconhecido e uma linha cortada, sem quebra no fim.
@@ -291,6 +305,18 @@ mod tests {
         acrescentar_historico(&p, &bom).unwrap();
         assert_eq!(ler_historico(&p).unwrap(), [bom]);
         assert!(fs::read_to_string(p.join(HISTORICO)).unwrap().starts_with(texto));
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn erro_de_leitura_ou_de_copia_nao_vira_cadastro_vazio() {
+        let p = pasta("erro");
+        fs::create_dir_all(p.join(ENTRADAS)).unwrap();
+        assert!(ler_entradas(&p).is_err());
+        fs::remove_dir(p.join(ENTRADAS)).unwrap();
+        fs::write(p.join(ENTRADAS), "lixo").unwrap();
+        fs::create_dir(p.join("entradas.bak")).unwrap();
+        assert!(ler_entradas(&p).is_err());
         fs::remove_dir_all(p).unwrap();
     }
 

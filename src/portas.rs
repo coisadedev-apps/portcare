@@ -13,6 +13,9 @@ pub struct Porta {
     pub flags: Option<u32>,
     pub conector: Result<Conector, String>,
     pub dispositivo: Option<String>,
+    /// O dispositivo é, ou alimenta, um teclado ou mouse. Falso para hub e Bluetooth.
+    pub teclado: bool,
+    pub mouse: bool,
     /// Valores originais, para `--bruto`.
     pub bruto: Vec<String>,
 }
@@ -22,6 +25,7 @@ pub struct Conexao {
     pub status: i32,
     pub vid: u16,
     pub pid: u16,
+    pub hub: bool,
 }
 
 pub struct Conector {
@@ -91,24 +95,31 @@ impl Entrada<'_> {
     }
 
     pub fn tipo(&self) -> String {
-        let protocolos = self.portas.iter().filter_map(|p| p.protocolos.as_ref().ok()).fold(0, |a, b| a | b);
-        let usb = if protocolos & USB300 != 0 && protocolos & USB200 == 0 {
+        let usb = match self.versao() {
             // Sinal de que a junção não achou a outra metade.
-            "3.x (sem par 2.0)"
-        } else if protocolos & USB300 != 0 {
-            "3.x"
-        } else if protocolos & USB200 != 0 {
-            "2.0"
-        } else if protocolos & USB110 != 0 {
-            "1.1"
-        } else {
-            "desconhecido"
+            Some("3.x") if self.protocolos() & USB200 == 0 => "3.x (sem par 2.0)",
+            Some(versao) => versao,
+            None => "desconhecido",
         };
-        let tipo_c = self
-            .portas
-            .iter()
-            .any(|p| p.conector.as_ref().is_ok_and(|c| c.propriedades & TIPO_C != 0));
-        if tipo_c { format!("USB-C {usb}") } else { usb.to_string() }
+        if self.usb_c() { format!("USB-C {usb}") } else { usb.to_string() }
+    }
+
+    fn protocolos(&self) -> u32 {
+        self.portas.iter().filter_map(|p| p.protocolos.as_ref().ok()).fold(0, |a, b| a | b)
+    }
+
+    /// O maior USB que a entrada aceita.
+    pub fn versao(&self) -> Option<&'static str> {
+        let protocolos = self.protocolos();
+        [(USB300, "3.x"), (USB200, "2.0"), (USB110, "1.1")]
+            .into_iter()
+            .find(|(bit, _)| protocolos & bit != 0)
+            .map(|(_, versao)| versao)
+    }
+
+    /// O que a placa informa, e ela pode errar.
+    pub fn usb_c(&self) -> bool {
+        self.portas.iter().any(|p| p.conector.as_ref().is_ok_and(|c| c.propriedades & TIPO_C != 0))
     }
 
     /// O status mais importante entre as metades.
@@ -193,7 +204,7 @@ mod tests {
             hub: normalizar_hub(hub),
             numero,
             local: format!("{hub}#USB({numero})"),
-            conexao: Ok(Conexao { status: 0, vid: 0, pid: 0 }),
+            conexao: Ok(Conexao { status: 0, vid: 0, pid: 0, hub: false }),
             protocolos: Ok(protocolos),
             flags: Some(0),
             conector: Ok(Conector {
@@ -201,6 +212,8 @@ mod tests {
                 companheiras: par.iter().map(|(h, n)| (normalizar_hub(h), *n)).collect(),
             }),
             dispositivo: None,
+            teclado: false,
+            mouse: false,
             bruto: vec![],
         }
     }
@@ -249,8 +262,8 @@ mod tests {
             porta("RAIZ", 1, 3, 1, Some(("RAIZ", 17))),
             porta("RAIZ", 17, 4, 1, None),
         ];
-        portas[0].conexao = Ok(Conexao { status: 1, vid: 1, pid: 2 });
-        portas[1].conexao = Ok(Conexao { status: 2, vid: 0, pid: 0 });
+        portas[0].conexao = Ok(Conexao { status: 1, vid: 1, pid: 2, hub: false });
+        portas[1].conexao = Ok(Conexao { status: 2, vid: 0, pid: 0, hub: false });
         assert!(juntar(&portas)[0].em_alerta());
 
         portas[1].conexao = Err("acesso negado".into());

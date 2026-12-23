@@ -185,11 +185,13 @@ mod tests {
             hub: "raiz".into(),
             numero: 1,
             local: "RAIZ#USB(1)".into(),
-            conexao: Ok(Conexao { status, vid, pid }),
+            conexao: Ok(Conexao { status, vid, pid, hub: false }),
             protocolos: Ok(3),
             flags: Some(flags),
             conector: Ok(Conector { propriedades: 1, companheiras: vec![] }),
             dispositivo: None,
+            teclado: false,
+            mouse: false,
             bruto: vec![],
         }
     }

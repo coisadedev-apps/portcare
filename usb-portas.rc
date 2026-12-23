@@ -1,0 +1,38 @@
+#include <windows.h>
+#include <commctrl.h>
+
+// Provisório, como o nome do app.
+1 ICON "assets/usb-portas.ico"
+
+// Manifesto da aplicação (RT_MANIFEST = 24, ID 1): Common Controls v6 e DPI.
+1 24 "usb-portas.exe.manifest"
+
+// Os textos vêm de src/janela.rs, em português ou inglês. Os IDs também estão lá.
+
+// Janela principal. Posição e tamanho dos controles são calculados em `arrumar`.
+100 DIALOGEX 0, 0, 420, 240
+STYLE WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | DS_CENTER
+CLASS "UsbPortas"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "", 101, 0, 0, 10, 10, SS_NOPREFIX
+    CONTROL "", 102, WC_LISTVIEW, LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 0, 0, 10, 10
+    PUSHBUTTON "", 103, 0, 0, 10, 10
+    // Desligado até a Tarefa 4.
+    PUSHBUTTON "", 104, 0, 0, 10, 10, WS_DISABLED
+END
+
+// Nome, local e USB-C de uma entrada.
+200 DIALOGEX 0, 0, 240, 174
+STYLE WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "", 201, 8, 8, 224, 62, SS_NOPREFIX
+    LTEXT "", 202, 8, 74, 224, 9
+    EDITTEXT 203, 8, 85, 224, 13, ES_AUTOHSCROLL
+    LTEXT "", 204, 8, 105, 60, 9
+    COMBOBOX 205, 8, 116, 100, 80, CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL
+    AUTOCHECKBOX "", 206, 124, 116, 108, 13
+    DEFPUSHBUTTON "", IDOK, 118, 152, 55, 15
+    PUSHBUTTON "", IDCANCEL, 177, 152, 55, 15
+END

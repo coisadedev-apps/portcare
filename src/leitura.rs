@@ -126,9 +126,15 @@ fn ler_hub(link: &str, leitura: &mut Leitura) -> Result<(), String> {
             Err(erro) => (Err(erro), None),
         };
         let conector = ler_conector(&hub, link, numero, &mut bruto);
-        let dispositivo = match &conexao {
-            Ok(c) if c.status != 0 => filhos.iter().find(|(p, _)| *p == numero).and_then(|(_, d)| nome(*d)),
+        let devnode = match &conexao {
+            Ok(c) if c.status != 0 => filhos.iter().find(|(p, _)| *p == numero).map(|(_, d)| *d),
             _ => None,
+        };
+        let dispositivo = devnode.and_then(nome);
+        // O que está atrás de um hub aparece nas portas do hub.
+        let (teclado, mouse) = match (devnode, &conexao) {
+            (Some(d), Ok(c)) if !c.hub => teclado_e_mouse(d),
+            _ => (false, false),
         };
         leitura.portas.push(Porta {
             hub: normalizar_hub(link),
@@ -139,6 +145,8 @@ fn ler_hub(link: &str, leitura: &mut Leitura) -> Result<(), String> {
             flags,
             conector,
             dispositivo,
+            teclado,
+            mouse,
             bruto,
         });
     }
@@ -177,7 +185,7 @@ fn ler_conexao(hub: &Hub, numero: u32, bruto: &mut Vec<String>) -> Result<Conexa
         d.bDeviceSubClass,
         d.bDeviceProtocol,
     ));
-    Ok(Conexao { status, vid: d.idVendor, pid: d.idProduct })
+    Ok(Conexao { status, vid: d.idVendor, pid: d.idProduct, hub: i.DeviceIsHub })
 }
 
 /// Protocolos da porta e `Flags`.
@@ -265,16 +273,39 @@ fn devnode_do_hub(link: &str) -> Option<u32> {
 
 /// Dispositivos ligados ao hub: (número da porta, devnode).
 fn dispositivos_do_hub(hub: u32) -> Vec<(u32, u32)> {
+    let com_porta = |d: u32| {
+        // Em dispositivos USB, o endereço no barramento é o número da porta.
+        let e = propriedade(d, &DEVPKEY_Device_Address).filter(|e| e.len() >= 2)?;
+        Some((u32::from(e[0]) | u32::from(e[1]) << 16, d))
+    };
+    filhos(hub).into_iter().filter_map(com_porta).collect()
+}
+
+/// Procura teclado e mouse no dispositivo e em tudo que ele cria.
+fn teclado_e_mouse(devnode: u32) -> (bool, bool) {
+    let (mut teclado, mut mouse) = (false, false);
+    let mut pilha = vec![devnode];
+    while let Some(d) = pilha.pop() {
+        // O nome da classe não muda com o idioma do Windows.
+        let classe = propriedade(d, &DEVPKEY_Device_Class).and_then(|p| textos(&p).into_iter().next());
+        match classe.as_deref() {
+            Some("Keyboard") => teclado = true,
+            Some("Mouse") => mouse = true,
+            // Um teclado Bluetooth não está plugado na entrada.
+            Some("Bluetooth") => continue,
+            _ => {}
+        }
+        pilha.extend(filhos(d));
+    }
+    (teclado, mouse)
+}
+
+fn filhos(devnode: u32) -> Vec<u32> {
     let mut lista = Vec::new();
     let mut atual = 0;
-    let mut r = unsafe { CM_Get_Child(&mut atual, hub, 0) };
+    let mut r = unsafe { CM_Get_Child(&mut atual, devnode, 0) };
     while r == CR_SUCCESS {
-        // Em dispositivos USB, o endereço no barramento é o número da porta.
-        if let Some(e) = propriedade(atual, &DEVPKEY_Device_Address)
-            && e.len() >= 2
-        {
-            lista.push((u32::from(e[0]) | u32::from(e[1]) << 16, atual));
-        }
+        lista.push(atual);
         let mut proximo = 0;
         r = unsafe { CM_Get_Sibling(&mut proximo, atual, 0) };
         atual = proximo;
