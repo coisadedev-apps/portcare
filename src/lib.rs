@@ -1,3 +1,4 @@
+pub mod dados;
 #[cfg(windows)]
 pub mod leitura;
 pub mod motor;

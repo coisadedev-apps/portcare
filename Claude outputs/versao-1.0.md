@@ -46,6 +46,7 @@ São 6 tarefas, nesta ordem. Cole uma por vez no Claude Code. Cada uma compila, 
 | Status 2 a 5, dispositivo informado pela pessoa | Falhou com {dispositivo}, {data}. Pode ser a entrada, o cabo ou o dispositivo |
 | Teste sem reação em 15 s | Não reagiu. Alguns aparelhos só usam a energia e nunca aparecem aqui, como certas caixas de som |
 | Cadastrada, sem registro | Ainda não testada |
+| 2 ou mais falhas em 30 dias, sem cumprir a regra de defeito | Instável: falhou {n} vezes em 30 dias, mas também funcionou |
 | Regra de defeito cumprida | Provável defeito nesta entrada |
 
 Nunca usar "funcionando" para uma entrada vazia, nem nota ou porcentagem de saúde.
@@ -76,6 +77,8 @@ Rode cargo test e o build de release para Windows. Não faça commit.
 **Conferir:** `diagnostico.exe listar` mostra a mesma saída de antes.
 
 ## Tarefa 2: guardar entradas e histórico
+
+Feita em 23/12/2026.
 
 ```text
 Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 2.
@@ -129,6 +132,9 @@ Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 3. Use
    a porta a ela. É assim que a entrada dividida do PC de mesa se completa.
 8. Permita renomear e remover uma entrada.
 9. Faça a leitura USB em outra thread. A janela nunca pode travar.
+10. Ao abrir, se entradas.tsv tiver linha inválida, copie o arquivo para
+    entradas.bak antes de qualquer gravação. Se a leitura do arquivo der erro,
+    avise e não grave por cima.
 
 Tudo deve funcionar pelo teclado. Não faça commit.
 ```
@@ -144,12 +150,17 @@ Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 4.
    os textos da tabela do plano. Se plugar em outra entrada, diga em qual foi.
    Se falhar ou não reagir, pergunte qual dispositivo foi plugado: os que já
    funcionaram neste computador, "Outro" ou "Não sei". Só grave o VID:PID se a
-   pessoa escolher um da lista, com origem "informado".
+   pessoa escolher um da lista, com origem "informado". Cada tentativa vira uma
+   linha só no histórico: espere a resposta antes de gravar a falha.
 2. Grave no histórico os eventos de entradas cadastradas, dentro e fora do teste.
 3. Ao abrir uma entrada, mostre as últimas 20 linhas do histórico e quantas
    quedas rápidas houve em 7 dias. Explique que tirar o dispositivo devagar
    também pode causar uma queda rápida.
-4. Aplique a regra de provável defeito da Tarefa 2.
+4. Aplique a regra de provável defeito da Tarefa 2. Se ela não valer, mas a
+   entrada tiver 2 ou mais Falhou ou NaoReagiu em 30 dias e algum Conectou no
+   mesmo período, mostre "Instável". Aqui as falhas sem identificação contam.
+   Se não houver Conectou no período, mostre só o último resultado. Faça a
+   regra em src/motor.rs, com teste.
 5. Se um dispositivo 3.x ligar em velocidade 2.0, avise na janela e sugira as
    entradas 3.x cadastradas que estão livres.
 6. Botão para apagar o histórico, com confirmação.
