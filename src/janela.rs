@@ -1,6 +1,6 @@
 //! Janela principal, cadastro guiado, teste e histórico.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -12,7 +12,8 @@ use usb_portas::dados::{
 };
 use usb_portas::leitura::{self, Leitura};
 use usb_portas::motor::{
-    Dispositivo, Motor, Tipo, instavel, ja_funcionaram, provavel_defeito, quedas_rapidas, reduzida_de_novo,
+    Dispositivo, Motor, Tipo, dica, instavel, ja_funcionaram, provavel_defeito, quedas_rapidas, reduzida_de_novo,
+    ultima_conexao,
 };
 use usb_portas::portas::{self, Porta, atras_de, candidatas, juntar};
 use usb_portas::teste::{PRAZO, Resposta, Resultado as ResultadoDoTeste, Teste, responder};
@@ -21,9 +22,14 @@ use windows::Win32::Globalization::{
     CompareStringEx, DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, GetUserDefaultUILanguage, NORM_IGNORECASE,
     SORT_DIGITSASNUMBERS, TIME_NOSECONDS,
 };
-use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, GetSysColorBrush, InvalidateRect};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CAccPropServices, HCF_HIGHCONTRASTON, HIGHCONTRASTW, IAccPropServices, LiveSetting_Property_GUID, NotifyWinEvent, Polite,
+};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, VK_DELETE, VK_F2};
@@ -31,6 +37,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR, Result, w};
 
 const WM_LEITURA: u32 = WM_APP + 1; // a outra thread terminou uma leitura
+const WM_ARRUMAR: u32 = WM_APP + 2; // o Windows terminou de trocar a escala
+const WM_FOCO: u32 = WM_APP + 3; // a janela voltou a ser a ativa
 
 // IDs de usb-portas.rc.
 const JANELA: u16 = 100;
@@ -43,6 +51,9 @@ const ID_REMOVER: i32 = 106;
 const ID_APAGAR: i32 = 107;
 /// Sem botão: Enter ou duplo clique na lista.
 const ID_HISTORICO: i32 = 108;
+const ID_CAIXA_TITULO: i32 = 109;
+const ID_CAIXA_TEXTO: i32 = 110;
+const ID_ENTENDI: i32 = 111;
 const FORMULARIO: u16 = 200;
 const ID_DETALHE: i32 = 201;
 const ID_ROTULO_NOME: i32 = 202;
@@ -54,6 +65,7 @@ const ESCOLHA: u16 = 300;
 const ID_TEXTO: i32 = 301;
 const ID_ITENS: i32 = 302;
 
+const DWLP_MSGRESULT: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(0);
 // Em 64 bits, o DWLP_USER do diálogo fica depois de dois ponteiros.
 const DWLP_USER: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(2 * size_of::<isize>() as i32);
 
@@ -90,6 +102,8 @@ struct App {
     motor: Motor,
     /// Última conexão vista em cada porta, para reconhecer o que veio junto com um hub.
     conexoes: BTreeMap<String, SystemTime>,
+    /// Dicas em que a pessoa escolheu "Entendi" (veja `motor::dica`).
+    dispensadas: BTreeMap<u64, Option<SystemTime>>,
     /// Portas que mudaram e ainda não foram mostradas à pessoa.
     fila: VecDeque<String>,
     /// Porta da pergunta aberta agora.
@@ -112,8 +126,29 @@ struct App {
 #[derive(Clone, Default, PartialEq)]
 struct Tela {
     aviso: String,
+    caixa: Option<Caixa>,
     botao: &'static str,
     linhas: Vec<Linha>,
+}
+
+/// Destaque acima da lista.
+#[derive(Clone, PartialEq)]
+struct Caixa {
+    titulo: &'static str,
+    texto: String,
+    /// A entrada da dica, que tem o botão "Entendi". `None` se for um erro.
+    dica: Option<u64>,
+}
+
+/// O que `arrumar` calcula e `pintar_fundo` usa.
+#[derive(Clone, Copy, Default)]
+struct Pintura {
+    /// Vazia se não há caixa.
+    caixa: RECT,
+    /// `lfHeight` da fonte da janela, que muda com a escala.
+    altura: i32,
+    titulo: HFONT,
+    icone: HFONT,
 }
 
 #[derive(Clone, PartialEq)]
@@ -127,6 +162,7 @@ thread_local! {
     // Os diálogos rodam o próprio laço de mensagens e voltam a entrar em `proc_janela`:
     // nunca abrir um deles, nem mandar mensagem a um controle, de dentro de `com_app`.
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static PINTURA: Cell<Pintura> = Cell::new(Pintura::default());
 }
 
 fn com_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
@@ -147,9 +183,14 @@ struct Textos {
     convite: &'static str,
     normal: &'static str,
     plugue: &'static str,
-    bloqueado: &'static str,
-    erro_usb: &'static str,
-    erro_hub: &'static str,
+    // Caixa acima da lista. Os erros têm título e texto.
+    entendi: &'static str,
+    dica_titulo: &'static str,
+    dica: &'static str,
+    dica_trocar: &'static str,
+    erro_leitura: [&'static str; 2],
+    erro_hub: [&'static str; 2],
+    erro_historico: [&'static str; 2],
     // Colunas da lista.
     sem_teste: &'static str,
     lendo: &'static str,
@@ -193,7 +234,6 @@ struct Textos {
     apagar_titulo: &'static str,
     apagar_texto: &'static str,
     erro_apagar: &'static str,
-    erro_historico: &'static str,
     historico_de: &'static str,
     quedas: &'static str,
     funcionou: &'static str,
@@ -219,6 +259,7 @@ struct Textos {
     tirar: &'static str,
     tirar_texto: &'static str,
     tirar_fixo: &'static str,
+    erro_usb: &'static str,
     plugar: &'static str,
     plugar_texto: &'static str,
     qual_dispositivo: &'static str,
@@ -264,9 +305,22 @@ const PT: Textos = Textos {
         clique duas vezes.",
     plugue: "Plugue um pendrive em uma entrada e espere o app encontrar. Repita em cada uma. No fim, clique em \
         \"Concluir cadastro\".",
-    bloqueado: "O cadastro não pôde ser lido. Para não perder o que já existe, nada será gravado. Feche o app e tente de novo.",
-    erro_usb: "O Windows não deixou ler as entradas USB agora.",
-    erro_hub: "Uma parte das entradas USB não pôde ser lida agora.",
+    entendi: "E&ntendi",
+    dica_titulo: "Este dispositivo pode ficar mais rápido",
+    dica: "Ele é USB 3.x, mas ligou em velocidade USB 2.0 em {nome}. ",
+    dica_trocar: "Plugue em uma entrada 3.x livre: {livres}.",
+    erro_leitura: [
+        "Não foi possível ler as entradas USB",
+        "A lista pode estar desatualizada. Se o aviso continuar, feche o app e abra de novo.",
+    ],
+    erro_hub: [
+        "Uma parte das entradas USB não pôde ser lida",
+        "Algumas podem aparecer como \"Não encontrada agora\". Se o aviso continuar, feche o app e abra de novo.",
+    ],
+    erro_historico: [
+        "Uma parte do histórico não pôde ser lida ou salva",
+        "Os últimos resultados podem se perder ao fechar o app.",
+    ],
     sem_teste: "Ainda não testada",
     lendo: "Lendo...",
     nao_encontrada: "Não encontrada agora",
@@ -320,7 +374,6 @@ const PT: Textos = Textos {
     apagar_texto: "Os testes, as falhas e as conexões guardados serão apagados, e não dá para desfazer. Os nomes das entradas \
         continuam.",
     erro_apagar: "Não foi possível apagar o histórico",
-    erro_historico: "Uma parte do histórico não pôde ser lida ou salva. Os últimos resultados podem se perder ao fechar o app.",
     historico_de: "Histórico de {nome}",
     quedas: "Quedas rápidas em 7 dias: {n}. Tirar o dispositivo devagar também pode causar uma queda rápida.",
     funcionou: "Funcionou com {dispositivo}, {data}",
@@ -347,6 +400,7 @@ const PT: Textos = Textos {
         O teste continua sozinho quando a entrada ficar vazia.",
     tirar_fixo: "{fixo}. O que você tirar para de responder até ser plugado de novo. Se não quiser fazer isso agora, escolha \
         Cancelar.",
+    erro_usb: "O Windows não deixou ler as entradas USB agora.",
     plugar: "Plugue algo em {nome}",
     plugar_texto: "Você tem 15 segundos. Use de preferência um dispositivo que já funcionou em outra entrada.",
     qual_dispositivo: "Qual dispositivo você plugou?",
@@ -392,9 +446,22 @@ const EN: Textos = Textos {
     normal: "Only the ports you added are shown here. To see a port's history, select it and press Enter, or double-click it.",
     plugue: "Plug a flash drive into a port and wait for the app to find it. Repeat for each port. When you're done, click \
         \"Finish adding\".",
-    bloqueado: "Your saved ports couldn't be read. To protect them, nothing will be saved. Close the app and try again.",
-    erro_usb: "Windows couldn't read the USB ports just now.",
-    erro_hub: "Some USB ports couldn't be read just now.",
+    entendi: "&Got it",
+    dica_titulo: "This device could be faster",
+    dica: "It's a USB 3.x device, but it connected at USB 2.0 speed in {nome}. ",
+    dica_trocar: "Plug it into a free 3.x port: {livres}.",
+    erro_leitura: [
+        "Couldn't read the USB ports",
+        "The list may be out of date. If this message stays, close the app and open it again.",
+    ],
+    erro_hub: [
+        "Some USB ports couldn't be read",
+        "Some may show as \"Not found right now\". If this message stays, close the app and open it again.",
+    ],
+    erro_historico: [
+        "Some of the history couldn't be read or saved",
+        "Recent results may be lost when you close the app.",
+    ],
     sem_teste: "Not tested yet",
     lendo: "Reading...",
     nao_encontrada: "Not found right now",
@@ -447,7 +514,6 @@ const EN: Textos = Textos {
     apagar_titulo: "Clear the history of all ports?",
     apagar_texto: "All saved tests, failures and connections will be deleted. This can't be undone. Your port names will stay.",
     erro_apagar: "Couldn't clear the history",
-    erro_historico: "Some of the history couldn't be read or saved. Recent results may be lost when you close the app.",
     historico_de: "History of {nome}",
     quedas: "Quick drops in 7 days: {n}. Unplugging a device slowly can also cause a quick drop.",
     funcionou: "Worked with {dispositivo}, {data}",
@@ -474,6 +540,7 @@ const EN: Textos = Textos {
         files.\n\nThe test continues on its own once the port is empty.",
     tirar_fixo: "{fixo}. Whatever you unplug stops responding until you plug it in again. If you don't want to do this now, choose \
         Cancel.",
+    erro_usb: "Windows couldn't read the USB ports just now.",
     plugar: "Plug something into {nome}",
     plugar_texto: "You have 15 seconds. If you can, use a device that already worked in another port.",
     qual_dispositivo: "Which device did you plug in?",
@@ -577,6 +644,7 @@ unsafe fn rodar() -> Result<()> {
             cadastrando: false,
             motor: Motor::default(),
             conexoes: BTreeMap::new(),
+            dispensadas: BTreeMap::new(),
             fila: VecDeque::new(),
             atual: None,
             ignoradas: vec![],
@@ -653,6 +721,40 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 // Restaurada: pode haver pergunta esperando.
                 _ = PostMessageW(Some(hwnd), WM_LEITURA, WPARAM(0), LPARAM(0));
             }
+            // Depois desta mensagem, o Windows ainda troca as fontes e o tamanho dos controles.
+            WM_DPICHANGED => {
+                _ = PostMessageW(Some(hwnd), WM_ARRUMAR, WPARAM(0), LPARAM(0));
+                return 0;
+            }
+            WM_ARRUMAR => arrumar(hwnd),
+            // O Windows devolve o foco a quem o tinha, e "Entendi" pode ter sumido nesse meio-tempo.
+            WM_ACTIVATE => {
+                _ = PostMessageW(Some(hwnd), WM_FOCO, WPARAM(0), LPARAM(0));
+                return 0;
+            }
+            WM_FOCO => {
+                if !tem_entendi(hwnd) {
+                    tirar_foco(hwnd, ID_ENTENDI);
+                }
+            }
+            // O alto contraste foi ligado ou desligado.
+            WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+                return 0;
+            }
+            WM_ERASEBKGND => {
+                pintar_fundo(hwnd, HDC(wparam.0 as *mut _));
+                SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, 1);
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN
+                if [ID_CAIXA_TITULO, ID_CAIXA_TEXTO, ID_ENTENDI].contains(&GetDlgCtrlID(HWND(lparam.0 as *mut _))) =>
+            {
+                let hdc = HDC(wparam.0 as *mut _);
+                let cores = cores(tem_entendi(hwnd));
+                SetTextColor(hdc, cores.texto);
+                SetBkColor(hdc, cores.fundo);
+                return pincel(hdc, cores.fundo).0 as isize;
+            }
             // Um diálogo fechou: pode haver pergunta esperando.
             WM_ENABLE if wparam.0 != 0 => _ = PostMessageW(Some(hwnd), WM_LEITURA, WPARAM(0), LPARAM(0)),
             WM_GETMINMAXINFO => {
@@ -670,6 +772,14 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 } else {
                     iniciar_cadastro(hwnd);
                 }
+            }
+            WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == ID_ENTENDI => {
+                com_app(|app| {
+                    let id = app.tela.caixa.as_ref()?.dica?;
+                    let entrada = app.entradas.iter().find(|e| e.id == id)?;
+                    app.dispensadas.insert(id, ultima_conexao(entrada, &app.conexoes))
+                });
+                atualizar(hwnd);
             }
             WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == ID_TESTAR => testar(hwnd),
             WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == ID_APAGAR => apagar(hwnd),
@@ -716,8 +826,13 @@ unsafe fn montar(hwnd: HWND) {
     unsafe {
         let t = textos();
         _ = SetWindowTextW(hwnd, &HSTRING::from(t.titulo));
-        let botoes =
-            [(ID_TESTAR, t.testar), (ID_EDITAR, t.editar), (ID_REMOVER, t.remover), (ID_APAGAR, t.apagar)];
+        let botoes = [
+            (ID_ENTENDI, t.entendi),
+            (ID_TESTAR, t.testar),
+            (ID_EDITAR, t.editar),
+            (ID_REMOVER, t.remover),
+            (ID_APAGAR, t.apagar),
+        ];
         for (id, texto) in botoes {
             _ = SetDlgItemTextW(hwnd, id, &HSTRING::from(texto));
         }
@@ -748,6 +863,15 @@ unsafe fn montar(hwnd: HWND) {
             };
             lista(hwnd, LVM_INSERTGROUP, usize::MAX, &raw const grupo as isize);
         }
+        // Sem isto, o leitor de tela só leria a caixa se a pessoa fosse até ela.
+        _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Ok(servico) = CoCreateInstance::<_, IAccPropServices>(&CAccPropServices, None, CLSCTX_INPROC_SERVER) {
+            for id in [ID_CAIXA_TITULO, ID_CAIXA_TEXTO] {
+                let Ok(controle) = GetDlgItem(Some(hwnd), id) else { continue };
+                let educado = VARIANT::from(Polite.0);
+                _ = servico.SetHwndProp(controle, OBJID_CLIENT.0 as u32, CHILDID_SELF, LiveSetting_Property_GUID, &educado);
+            }
+        }
         arrumar(hwnd);
     }
 }
@@ -761,9 +885,8 @@ unsafe fn arrumar(hwnd: HWND) {
         if GetClientRect(hwnd, &mut area).is_err() || area.bottom == 0 {
             return; // minimizada
         }
-        let (margem, aviso, botao) = (px(12), px(68), px(30));
+        let (margem, espaco, botao) = (px(12), px(10), px(30));
         let largura = area.right - 2 * margem;
-        let topo = margem + aviso;
         let base = area.bottom - margem - botao;
         let mover = |id, x, y, w, h| {
             if let Ok(controle) = GetDlgItem(Some(hwnd), id) {
@@ -771,17 +894,215 @@ unsafe fn arrumar(hwnd: HWND) {
                 _ = InvalidateRect(Some(controle), None, true);
             }
         };
-        mover(ID_AVISO, margem, margem, largura, aviso);
+
+        let mut topo = margem;
+        let aviso = altura_do_texto(hwnd, ID_AVISO, largura);
+        mover(ID_AVISO, margem, topo, largura, aviso);
+        if aviso > 0 {
+            topo += aviso + espaco;
+        }
+
+        let mut pintura = fontes(hwnd);
+        // Faixa, espaço, ícone, espaço, textos, espaço e, na dica, "Entendi" e outro espaço.
+        let x = margem + px(4) + espaco + px(16) + px(8);
+        let entendi = if tem_entendi(hwnd) { px(90) + espaco } else { 0 };
+        let util = largura + margem - x - espaco - entendi;
+        let titulo = altura_do_texto(hwnd, ID_CAIXA_TITULO, util);
+        pintura.caixa = RECT::default();
+        if titulo > 0 {
+            let texto = altura_do_texto(hwnd, ID_CAIXA_TEXTO, util);
+            let textos = titulo + px(2) + texto;
+            let altura = if entendi > 0 { textos.max(botao) } else { textos } + 2 * espaco;
+            mover(ID_CAIXA_TITULO, x, topo + espaco, util, titulo);
+            mover(ID_CAIXA_TEXTO, x, topo + espaco + titulo + px(2), util, texto);
+            mover(ID_ENTENDI, x + util + espaco, topo + (altura - botao) / 2, px(90), botao);
+            pintura.caixa = RECT { left: margem, top: topo, right: margem + largura, bottom: topo + altura };
+            topo += altura + espaco;
+        }
+        PINTURA.set(pintura);
+        _ = InvalidateRect(Some(hwnd), None, true);
+
+        let mut antes = RECT::default();
+        if let Ok(controle) = GetDlgItem(Some(hwnd), ID_LISTA) {
+            _ = GetWindowRect(controle, &mut antes);
+        }
         mover(ID_LISTA, margem, topo, largura, (base - margem - topo).max(0));
         mover(ID_CADASTRAR, margem, base, px(160), botao);
         mover(ID_TESTAR, margem + px(168), base, px(130), botao);
         mover(ID_EDITAR, margem + px(306), base, px(90), botao);
         mover(ID_REMOVER, margem + px(404), base, px(90), botao);
         mover(ID_APAGAR, margem + px(502), base, px(140), botao);
-        // Espaço para a barra de rolagem vertical.
-        let util = largura - GetSystemMetrics(SM_CXVSCROLL) - px(6);
-        for (i, parte) in [22, 13, 25, 40].into_iter().enumerate() {
-            lista(hwnd, LVM_SETCOLUMNWIDTH, i, (util * parte / 100) as isize);
+        // A caixa que aparece ou some não desfaz a largura que a pessoa deu às colunas.
+        if antes.right - antes.left != largura {
+            // Espaço para a barra de rolagem vertical.
+            let util = largura - GetSystemMetrics(SM_CXVSCROLL) - px(6);
+            for (i, parte) in [22, 13, 25, 40].into_iter().enumerate() {
+                lista(hwnd, LVM_SETCOLUMNWIDTH, i, (util * parte / 100) as isize);
+            }
+        }
+    }
+}
+
+/// Altura do texto do controle, com quebra de linha. 0 se não há texto.
+unsafe fn altura_do_texto(hwnd: HWND, id: i32, largura: i32) -> i32 {
+    unsafe {
+        let Ok(controle) = GetDlgItem(Some(hwnd), id) else { return 0 };
+        let mut texto = vec![0u16; GetWindowTextLengthW(controle) as usize + 1];
+        let n = GetWindowTextW(controle, &mut texto) as usize;
+        if n == 0 {
+            return 0;
+        }
+        let mut area = RECT { right: largura, ..Default::default() };
+        let hdc = GetDC(Some(controle));
+        let antes = SelectObject(hdc, HGDIOBJ(SendMessageW(controle, WM_GETFONT, None, None).0 as *mut _));
+        DrawTextW(hdc, &mut texto[..n], &mut area, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+        SelectObject(hdc, antes);
+        ReleaseDC(Some(controle), hdc);
+        area.bottom
+    }
+}
+
+/// Título em negrito e ícone, a partir da fonte da janela, que o Windows troca com a escala.
+unsafe fn fontes(hwnd: HWND) -> Pintura {
+    let mut pintura = PINTURA.get();
+    unsafe {
+        let normal = SendDlgItemMessageW(hwnd, ID_AVISO, WM_GETFONT, WPARAM(0), LPARAM(0)).0;
+        let mut fonte = LOGFONTW::default();
+        let lida = GetObjectW(HGDIOBJ(normal as *mut _), size_of::<LOGFONTW>() as i32, Some(&raw mut fonte as *mut _));
+        let velhas = [pintura.titulo, pintura.icone];
+        let mudou = lida != 0 && fonte.lfHeight != pintura.altura;
+        if mudou {
+            pintura.altura = fonte.lfHeight;
+            fonte.lfWeight = FW_BOLD.0 as i32;
+            pintura.titulo = CreateFontIndirectW(&fonte);
+            // Vem com o Windows 10 e o 11. O ícone é um caractere, então aceita qualquer cor e escala.
+            let mut icone = LOGFONTW { lfHeight: fonte.lfHeight * 4 / 3, lfCharSet: DEFAULT_CHARSET, ..Default::default() };
+            for (de, para) in "Segoe MDL2 Assets".encode_utf16().zip(&mut icone.lfFaceName) {
+                *para = de;
+            }
+            pintura.icone = CreateFontIndirectW(&icone);
+        }
+        // Sempre: ao trocar a escala, o Windows põe a fonte normal em todos os controles.
+        SendDlgItemMessageW(hwnd, ID_CAIXA_TITULO, WM_SETFONT, WPARAM(pintura.titulo.0 as usize), LPARAM(0));
+        if mudou {
+            for velha in velhas.into_iter().filter(|f| !f.is_invalid()) {
+                _ = DeleteObject(velha.into());
+            }
+        }
+    }
+    pintura
+}
+
+struct Cores {
+    fundo: COLORREF,
+    texto: COLORREF,
+    /// Borda, faixa e ícone.
+    destaque: COLORREF,
+}
+
+/// Azul na dica, amarelo no erro. O texto passa de 15:1 nos dois, e o destaque, de 4,5:1.
+fn cores(dica: bool) -> Cores {
+    // COLORREF é 0x00BBGGRR.
+    let rgb = |cor: u32| COLORREF(cor.swap_bytes() >> 8);
+    let mut contraste = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    let dados = Some(&raw mut contraste as *mut _);
+    unsafe {
+        let lido = SystemParametersInfoW(SPI_GETHIGHCONTRAST, contraste.cbSize, dados, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        if lido.is_ok() && contraste.dwFlags.contains(HCF_HIGHCONTRASTON) {
+            let texto = COLORREF(GetSysColor(COLOR_WINDOWTEXT));
+            return Cores { fundo: COLORREF(GetSysColor(COLOR_WINDOW)), texto, destaque: texto };
+        }
+    }
+    let (fundo, destaque) = if dica { (0xEBF3FC, 0x0F5CA8) } else { (0xFFF6D6, 0x8A5300) };
+    Cores { fundo: rgb(fundo), texto: rgb(0x1A1A1A), destaque: rgb(destaque) }
+}
+
+/// O pincel é do próprio HDC: não precisa ser apagado.
+unsafe fn pincel(hdc: HDC, cor: COLORREF) -> HBRUSH {
+    unsafe {
+        SetDCBrushColor(hdc, cor);
+        HBRUSH(GetStockObject(DC_BRUSH).0)
+    }
+}
+
+/// Fundo da janela e, se houver, a caixa: borda, faixa à esquerda e ícone.
+unsafe fn pintar_fundo(hwnd: HWND, hdc: HDC) {
+    unsafe {
+        let mut area = RECT::default();
+        _ = GetClientRect(hwnd, &mut area);
+        FillRect(hdc, &area, GetSysColorBrush(COLOR_BTNFACE));
+        let Pintura { caixa, icone, .. } = PINTURA.get();
+        if caixa.bottom == 0 {
+            return;
+        }
+        let px = |n: i32| n * GetDpiForWindow(hwnd) as i32 / 96;
+        let dica = tem_entendi(hwnd);
+        let cores = cores(dica);
+        FillRect(hdc, &caixa, pincel(hdc, cores.destaque));
+        let borda = px(1);
+        let dentro = RECT {
+            left: caixa.left + px(4),
+            top: caixa.top + borda,
+            right: caixa.right - borda,
+            bottom: caixa.bottom - borda,
+        };
+        FillRect(hdc, &dentro, pincel(hdc, cores.fundo));
+
+        let antes = SelectObject(hdc, icone.into());
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, cores.destaque);
+        // "Info" e "Warning" da Segoe MDL2 Assets.
+        let mut desenho = [if dica { 0xE946 } else { 0xE7BA }];
+        let mut lugar = RECT { left: dentro.left + px(10), top: caixa.top + px(10), ..dentro };
+        DrawTextW(hdc, &mut desenho, &mut lugar, DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, antes);
+    }
+}
+
+/// A caixa é uma dica. Vale também com a janela ainda escondida.
+unsafe fn tem_entendi(hwnd: HWND) -> bool {
+    unsafe { GetDlgItem(Some(hwnd), ID_ENTENDI) }
+        .is_ok_and(|botao| unsafe { GetWindowLongW(botao, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0)
+}
+
+/// Se o foco está neste controle, vai para a lista.
+unsafe fn tirar_foco(hwnd: HWND, id: i32) {
+    unsafe {
+        if let (Ok(controle), Ok(lista)) = (GetDlgItem(Some(hwnd), id), GetDlgItem(Some(hwnd), ID_LISTA))
+            && GetFocus() == controle
+        {
+            SendMessageW(hwnd, WM_NEXTDLGCTL, Some(WPARAM(lista.0 as usize)), Some(LPARAM(1)));
+        }
+    }
+}
+
+unsafe fn mostrar_caixa(hwnd: HWND, antes: Option<&Caixa>, caixa: Option<&Caixa>) {
+    let partes = |c: Option<&Caixa>| c.map_or(Default::default(), |c| [c.titulo.to_string(), c.texto.clone()]);
+    let (antes, agora) = (partes(antes), partes(caixa));
+    let dica = caixa.is_some_and(|c| c.dica.is_some());
+    let visivel = |ligado| if ligado { SW_SHOWNA } else { SW_HIDE };
+    unsafe {
+        if !dica {
+            tirar_foco(hwnd, ID_ENTENDI);
+        }
+        if let Ok(botao) = GetDlgItem(Some(hwnd), ID_ENTENDI) {
+            _ = ShowWindow(botao, visivel(dica));
+        }
+        let ids = [ID_CAIXA_TITULO, ID_CAIXA_TEXTO];
+        for (id, texto) in ids.into_iter().zip(&agora) {
+            _ = SetDlgItemTextW(hwnd, id, &HSTRING::from(texto));
+            if let Ok(controle) = GetDlgItem(Some(hwnd), id) {
+                _ = ShowWindow(controle, visivel(!texto.is_empty()));
+            }
+        }
+        arrumar(hwnd);
+        for (i, id) in ids.into_iter().enumerate() {
+            if agora[i] != antes[i]
+                && !agora[i].is_empty()
+                && let Ok(controle) = GetDlgItem(Some(hwnd), id)
+            {
+                NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, controle, OBJID_CLIENT.0, CHILDID_SELF as i32);
+            }
         }
     }
 }
@@ -1094,11 +1415,8 @@ unsafe fn ligar_botoes(hwnd: HWND) {
         for (id, ligar) in botoes {
             let Ok(botao) = GetDlgItem(Some(hwnd), id) else { continue };
             // Um botão desligado com o foco deixaria o teclado sem resposta.
-            if !ligar
-                && GetFocus() == botao
-                && let Ok(controle) = GetDlgItem(Some(hwnd), ID_LISTA)
-            {
-                SendMessageW(hwnd, WM_NEXTDLGCTL, Some(WPARAM(controle.0 as usize)), Some(LPARAM(1)));
+            if !ligar {
+                tirar_foco(hwnd, id);
             }
             _ = EnableWindow(botao, ligar);
         }
@@ -1339,7 +1657,7 @@ unsafe fn mostrar_resultado(hwnd: HWND, entrada: &Entrada, resultado: ResultadoD
             };
             let titulo = com_app(|app| {
                 if reduzida {
-                    partes.push(conselho(app, entrada));
+                    partes.push(conselho(app, entrada, t.reduzida, t.trocar));
                 }
                 texto_registro(app, &registro)
             });
@@ -1599,6 +1917,10 @@ unsafe fn atualizar(hwnd: HWND) {
     unsafe {
         if tela.aviso != antes.aviso {
             _ = SetDlgItemTextW(hwnd, ID_AVISO, &HSTRING::from(&tela.aviso));
+            arrumar(hwnd);
+        }
+        if tela.caixa != antes.caixa {
+            mostrar_caixa(hwnd, antes.caixa.as_ref(), tela.caixa.as_ref());
         }
         if tela.botao != antes.botao {
             _ = SetDlgItemTextW(hwnd, ID_CADASTRAR, &HSTRING::from(tela.botao));
@@ -1637,8 +1959,8 @@ unsafe fn atualizar(hwnd: HWND) {
 
 fn montar_tela(app: &App) -> Tela {
     let t = textos();
-    let mut aviso = if app.bloqueado {
-        t.bloqueado
+    let aviso = if app.bloqueado {
+        "" // a caixa já diz tudo, e o convite não vale
     } else if app.cadastrando {
         t.plugue
     } else if app.entradas.is_empty() {
@@ -1647,23 +1969,29 @@ fn montar_tela(app: &App) -> Tela {
         t.normal
     }
     .to_string();
-    // Se houver mais de um, vale o que foi plugado por último.
-    let reduzida = app
-        .entradas
-        .iter()
-        .filter(|e| !app.cadastrando && da_entrada(e, app.leitura.as_ref()).reduzida())
-        .max_by_key(|e| e.portas.iter().filter_map(|p| app.conexoes.get(p)).max());
-    if let Some(entrada) = reduzida {
-        aviso = conselho(app, entrada);
+    let mut erros = vec![];
+    if app.bloqueado {
+        erros.push([t.erro_cadastro, t.erro_cadastro_texto]);
     }
     if app.erro_de_leitura {
-        aviso += &format!("\n{}", t.erro_usb);
+        erros.push(t.erro_leitura);
     } else if app.leitura.as_ref().is_some_and(|l| !l.erros.is_empty()) {
-        aviso += &format!("\n{}", t.erro_hub);
+        erros.push(t.erro_hub);
     }
     if app.erro_historico {
-        aviso += &format!("\n{}", t.erro_historico);
+        erros.push(t.erro_historico);
     }
+    let caixa = if let [[titulo, texto], outros @ ..] = &erros[..] {
+        let outros: String = outros.iter().map(|[titulo, texto]| format!("\n{titulo}. {texto}")).collect();
+        Some(Caixa { titulo, texto: format!("{texto}{outros}"), dica: None })
+    } else {
+        let reduzida = |e: &Entrada| !app.cadastrando && da_entrada(e, app.leitura.as_ref()).reduzida();
+        dica(&app.entradas, reduzida, &app.conexoes, &app.dispensadas).map(|e| Caixa {
+            titulo: t.dica_titulo,
+            texto: conselho(app, e, t.dica, t.dica_trocar),
+            dica: Some(e.id),
+        })
+    };
     let linhas = app.entradas.iter().map(|e| {
         let fisica = da_entrada(e, app.leitura.as_ref());
         let agora = if app.leitura.is_none() { t.lendo.to_string() } else { texto_agora(&fisica) };
@@ -1675,7 +2003,7 @@ fn montar_tela(app: &App) -> Tela {
     });
     let mut linhas: Vec<Linha> = linhas.collect();
     linhas.sort_by(|a, b| a.grupo.cmp(&b.grupo).then_with(|| comparar_nomes(&a.colunas[0], &b.colunas[0])));
-    Tela { aviso, botao: if app.cadastrando { t.concluir } else { t.cadastrar }, linhas }
+    Tela { aviso, caixa, botao: if app.cadastrando { t.concluir } else { t.cadastrar }, linhas }
 }
 
 /// Na ordem do idioma da pessoa, com "2" antes de "10".
@@ -1758,10 +2086,10 @@ fn data(horario: SystemTime) -> String {
 }
 
 /// O que fazer com um dispositivo 3.x ligado em velocidade 2.0 nesta entrada.
-fn conselho(app: &App, entrada: &Entrada) -> String {
+fn conselho(app: &App, entrada: &Entrada, inicio: &str, trocar: &str) -> String {
     let t = textos();
     let fisica = |e: &Entrada| da_entrada(e, app.leitura.as_ref());
-    let inicio = t.reduzida.replace("{nome}", &nome_e_local(entrada));
+    let inicio = inicio.replace("{nome}", &nome_e_local(entrada));
     if fisica(entrada).versao() == Some("3.x") && !reduzida_de_novo(entrada.id, &app.historico) {
         return inicio + t.replugar;
     }
@@ -1773,9 +2101,9 @@ fn conselho(app: &App, entrada: &Entrada) -> String {
             && outra.status() == Some(0)
             && !provavel_defeito(e.id, &app.historico, agora)
     };
-    // Três bastam, e cabem na linha acima da lista.
+    // Três bastam, e cabem na caixa acima da lista.
     let livres: Vec<String> = app.entradas.iter().filter(livre).take(3).map(nome_e_local).collect();
-    if livres.is_empty() { inicio + t.sem_livre } else { inicio + &t.trocar.replace("{livres}", &livres.join(", ")) }
+    if livres.is_empty() { inicio + t.sem_livre } else { inicio + &trocar.replace("{livres}", &livres.join(", ")) }
 }
 
 fn texto_tipo(versao: Option<&str>, usb_c: bool) -> String {

@@ -16,6 +16,11 @@ CLASS "UsbPortas"
 FONT 9, "Segoe UI"
 BEGIN
     LTEXT "", 101, 0, 0, 10, 10, SS_NOPREFIX
+    // Caixa da dica ou do aviso: título, texto e "Entendi". O fundo é pintado em `pintar_fundo`.
+    // SS_EDITCONTROL quebra também uma palavra maior que a linha.
+    LTEXT "", 109, 0, 0, 10, 10, SS_NOPREFIX | SS_EDITCONTROL | NOT WS_VISIBLE
+    LTEXT "", 110, 0, 0, 10, 10, SS_NOPREFIX | SS_EDITCONTROL | NOT WS_VISIBLE
+    PUSHBUTTON "", 111, 0, 0, 10, 10, NOT WS_VISIBLE
     CONTROL "", 102, WC_LISTVIEW, LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 0, 0, 10, 10
     PUSHBUTTON "", 103, 0, 0, 10, 10
     // Ligados com uma entrada selecionada.

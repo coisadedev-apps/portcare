@@ -205,6 +205,26 @@ pub fn ja_funcionaram(historico: &[Registro]) -> Vec<Dispositivo> {
     lista
 }
 
+/// `None` se nada foi plugado nela desde que o app abriu. `conexoes` é por `Porta::local`.
+pub fn ultima_conexao(entrada: &Entrada, conexoes: &BTreeMap<String, SystemTime>) -> Option<SystemTime> {
+    entrada.portas.iter().filter_map(|p| conexoes.get(p)).max().copied()
+}
+
+/// A entrada da dica de velocidade: a que recebeu algo por último, entre as que estão em
+/// velocidade reduzida. `dispensadas` guarda a `ultima_conexao` de quando a pessoa escolheu
+/// "Entendi": a dica daquela entrada volta quando algo for plugado nela de novo.
+pub fn dica<'a>(
+    entradas: &'a [Entrada],
+    reduzida: impl Fn(&Entrada) -> bool,
+    conexoes: &BTreeMap<String, SystemTime>,
+    dispensadas: &BTreeMap<u64, Option<SystemTime>>,
+) -> Option<&'a Entrada> {
+    entradas
+        .iter()
+        .filter(|e| reduzida(e) && dispensadas.get(&e.id) != Some(&ultima_conexao(e, conexoes)))
+        .max_by_key(|e| ultima_conexao(e, conexoes))
+}
+
 fn recente(r: &Registro, agora: SystemTime, periodo: Duration) -> bool {
     agora.duration_since(r.horario).is_ok_and(|t| t <= periodo)
 }
@@ -506,6 +526,44 @@ mod tests {
         assert!(!repetiu(&[uma]));
         assert!(!repetiu(&[uma, (91, 1, CONECTOU, PENDRIVE), uma]));
         assert!(!repetiu(&[(90, 1, REDUZIDA, MOUSE), uma]));
+    }
+
+    #[test]
+    fn dica_some_com_entendi_e_volta_ao_plugar() {
+        let entrada = |id, portas: &[&str]| Entrada {
+            id,
+            nome: String::new(),
+            local: Local::Frente,
+            usb_c: false,
+            portas: portas.iter().map(|p| p.to_string()).collect(),
+        };
+        let entradas = [entrada(1, &["P1", "P4"]), entrada(2, &["P2"])];
+        let (mut conexoes, mut dispensadas) = (BTreeMap::new(), BTreeMap::new());
+        let mostrada = |reduzidas: &[u64], conexoes: &_, dispensadas: &_| {
+            dica(&entradas, |e| reduzidas.contains(&e.id), conexoes, dispensadas).map(|e| e.id)
+        };
+        assert_eq!(mostrada(&[], &conexoes, &dispensadas), None);
+
+        // Já estava ligado quando o app abriu.
+        assert_eq!(mostrada(&[1], &conexoes, &dispensadas), Some(1));
+        dispensadas.insert(1, ultima_conexao(&entradas[0], &conexoes));
+        assert_eq!(mostrada(&[1], &conexoes, &dispensadas), None);
+
+        // Plugar em outra entrada mostra só a dica da outra.
+        conexoes.insert("P2".to_string(), dia(1));
+        assert_eq!(mostrada(&[1], &conexoes, &dispensadas), None);
+        assert_eq!(mostrada(&[1, 2], &conexoes, &dispensadas), Some(2));
+
+        // Plugar nela de novo, em qualquer metade, traz a dica de volta. Vale a mais recente.
+        conexoes.insert("P4".to_string(), dia(2));
+        assert_eq!(mostrada(&[1, 2], &conexoes, &dispensadas), Some(1));
+        // Dispensar uma mostra a outra, e tirar o dispositivo não traz a dica de volta.
+        dispensadas.insert(1, ultima_conexao(&entradas[0], &conexoes));
+        assert_eq!(mostrada(&[1, 2], &conexoes, &dispensadas), Some(2));
+        assert_eq!(mostrada(&[], &conexoes, &dispensadas), None);
+        assert_eq!(mostrada(&[1], &conexoes, &dispensadas), None);
+        conexoes.insert("P1".to_string(), dia(3));
+        assert_eq!(mostrada(&[1], &conexoes, &dispensadas), Some(1));
     }
 
     #[test]
