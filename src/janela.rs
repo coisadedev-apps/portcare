@@ -1,14 +1,16 @@
-//! Janela principal, cadastro guiado, teste e histórico.
+//! Janela principal, bandeja, cadastro guiado, teste e histórico.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use usb_portas::avisos::{Baloes, Suspensao};
 use usb_portas::dados::{
-    Entrada, Local, Origem, Registro, acrescentar_historico, apagar_historico, gravar_entradas, ler_entradas,
-    ler_historico, novo_id,
+    Entrada, Local, Origem, Registro, acrescentar_historico, apagar_historico, gravar_entradas,
+    gravar_ignoradas, ler_entradas, ler_historico, ler_ignoradas, novo_id,
 };
 use usb_portas::leitura::{self, Leitura};
 use usb_portas::motor::{
@@ -33,12 +35,26 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, VK_DELETE, VK_F2};
+use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR, Result, w};
 
 const WM_LEITURA: u32 = WM_APP + 1; // a outra thread terminou uma leitura
 const WM_ARRUMAR: u32 = WM_APP + 2; // o Windows terminou de trocar a escala
 const WM_FOCO: u32 = WM_APP + 3; // a janela voltou a ser a ativa
+const WM_MOSTRAR: u32 = WM_APP + 4; // a pessoa abriu o app de novo
+const WM_BANDEJA: u32 = WM_APP + 5; // clique no ícone ou no balão
+
+/// Enter ou Espaço no ícone. O crate `windows` não traz esta constante.
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+
+/// O Explorer reiniciou e perdeu os ícones da bandeja.
+static BARRA_CRIADA: AtomicU32 = AtomicU32::new(0);
+
+// Menu da bandeja.
+const MENU_ABRIR: usize = 1;
+const MENU_AJUDA: usize = 2;
+const MENU_SAIR: usize = 3;
 
 // IDs de usb-portas.rc.
 const JANELA: u16 = 100;
@@ -108,8 +124,14 @@ struct App {
     fila: VecDeque<String>,
     /// Porta da pergunta aberta agora.
     atual: Option<String>,
-    /// "Agora não" fora do cadastro: não perguntar de novo até fechar o app.
+    /// "Agora não" fora do cadastro: não perguntar de novo. Fica guardado em arquivo.
     ignoradas: Vec<String>,
+    baloes: Baloes,
+    /// Entrada do último balão, para o clique nele.
+    balao: Option<u64>,
+    suspensao: Suspensao,
+    /// Problema no cadastro ao abrir: título, texto e ícone. Espera a janela aparecer.
+    ao_mostrar: Option<(&'static str, String, PCWSTR)>,
     /// Na ordem do arquivo.
     historico: Vec<Registro>,
     /// O arquivo do histórico não pôde ser lido ou gravado alguma vez.
@@ -288,6 +310,15 @@ struct Textos {
     erro_cadastro: &'static str,
     erro_cadastro_texto: &'static str,
     erro_iniciar: &'static str,
+    erro_agora_nao: &'static str,
+    // Bandeja.
+    menu_abrir: &'static str,
+    menu_ajuda: &'static str,
+    menu_sair: &'static str,
+    /// Os balões cortam o título em 63 letras e o texto em 255.
+    na_bandeja: [&'static str; 2],
+    falha: [&'static str; 2],
+    ajuda: &'static str,
 }
 
 const PT: Textos = Textos {
@@ -311,15 +342,15 @@ const PT: Textos = Textos {
     dica_trocar: "Plugue em uma entrada 3.x livre: {livres}.",
     erro_leitura: [
         "Não foi possível ler as entradas USB",
-        "A lista pode estar desatualizada. Se o aviso continuar, feche o app e abra de novo.",
+        "A lista pode estar desatualizada. Se o aviso continuar, use \"Sair\" no ícone ao lado do relógio e abra o app de novo.",
     ],
     erro_hub: [
         "Uma parte das entradas USB não pôde ser lida",
-        "Algumas podem aparecer como \"Não encontrada agora\". Se o aviso continuar, feche o app e abra de novo.",
+        "Algumas podem aparecer como \"Não encontrada agora\". Se o aviso continuar, use \"Sair\" no ícone ao lado do relógio e abra o app de novo.",
     ],
     erro_historico: [
         "Uma parte do histórico não pôde ser lida ou salva",
-        "Os últimos resultados podem se perder ao fechar o app.",
+        "Os últimos resultados podem se perder ao sair do app.",
     ],
     sem_teste: "Ainda não testada",
     lendo: "Lendo...",
@@ -357,8 +388,8 @@ const PT: Textos = Textos {
     salvar: "&Salvar",
     pular: "&Pular",
     sem_cadastro: "Esta entrada ainda não está cadastrada",
-    sem_cadastro_texto: "Dê um nome que ajude você a reconhecer a entrada depois. Se escolher Agora não, o app só volta a \
-        perguntar sobre ela quando for aberto de novo.",
+    sem_cadastro_texto: "Dê um nome que ajude você a reconhecer a entrada depois. Se escolher Agora não, o app não pergunta \
+        mais sobre ela. Para dar um nome depois, use \"Cadastrar entradas\".",
     agora_nao: "&Agora não",
     qual: "É uma entrada nova ou uma já cadastrada?",
     qual_texto: "Em alguns computadores, o Windows mostra a mesma entrada como duas: uma para USB 2.0 e outra para USB 3.x. \
@@ -429,8 +460,23 @@ const PT: Textos = Textos {
     linha_invalida: "Uma parte do cadastro estava danificada",
     linha_invalida_texto: "O que deu para ler está na lista. Uma cópia do arquivo original foi guardada em:\n{arquivo}",
     erro_cadastro: "Não foi possível ler o cadastro",
-    erro_cadastro_texto: "Para não perder o que já existe, nada será gravado. Feche o app e tente de novo.",
+    erro_cadastro_texto: "Para não perder o que já existe, nada será gravado. Use \"Sair\" no ícone ao lado do relógio e abra o app de \
+        novo.",
     erro_iniciar: "O app não conseguiu iniciar.",
+    erro_agora_nao: "Não foi possível guardar sua escolha. O app pode perguntar de novo quando for reaberto",
+    menu_abrir: "&Abrir",
+    menu_ajuda: "A&juda e sobre",
+    menu_sair: "&Sair",
+    na_bandeja: [
+        "O app continua aberto",
+        "Ele fica ao lado do relógio e avisa se uma entrada cadastrada falhar. Para encerrar, use \"Sair\" no menu do ícone.",
+    ],
+    falha: ["Uma entrada USB falhou", "Algo falhou em {nome}. Clique aqui para abrir o app e testar a entrada."],
+    ajuda: "Para cadastrar, escolha \"Cadastrar entradas\" e plugue um pendrive em uma entrada de cada vez. O app encontra a \
+        entrada e pede um nome para ela.\n\n\
+        Para testar, selecione uma entrada, escolha \"Testar entrada\" e siga as instruções.\n\n\
+        Ao fechar a janela, o app continua ao lado do relógio e avisa se uma entrada cadastrada falhar.\n\n\
+        Os nomes e o histórico ficam só neste computador. Nada é enviado.",
 };
 
 const EN: Textos = Textos {
@@ -452,15 +498,15 @@ const EN: Textos = Textos {
     dica_trocar: "Plug it into a free 3.x port: {livres}.",
     erro_leitura: [
         "Couldn't read the USB ports",
-        "The list may be out of date. If this message stays, close the app and open it again.",
+        "The list may be out of date. If this message stays, choose \"Exit\" in the icon next to the clock and open the app again.",
     ],
     erro_hub: [
         "Some USB ports couldn't be read",
-        "Some may show as \"Not found right now\". If this message stays, close the app and open it again.",
+        "Some may show as \"Not found right now\". If this message stays, choose \"Exit\" in the icon next to the clock and open the app again.",
     ],
     erro_historico: [
         "Some of the history couldn't be read or saved",
-        "Recent results may be lost when you close the app.",
+        "Recent results may be lost when you exit the app.",
     ],
     sem_teste: "Not tested yet",
     lendo: "Reading...",
@@ -499,7 +545,7 @@ const EN: Textos = Textos {
     pular: "S&kip",
     sem_cadastro: "This port hasn't been added yet",
     sem_cadastro_texto: "Choose a name that will help you recognize the port later. If you choose Not now, the app won't ask \
-        about it again until the next time you open it.",
+        about it again. To name it later, use \"Add ports\".",
     agora_nao: "N&ot now",
     qual: "Is this a new port or one you already added?",
     qual_texto: "On some computers, Windows shows the same port as two: one for USB 2.0 and one for USB 3.x. If you already \
@@ -569,8 +615,23 @@ const EN: Textos = Textos {
     linha_invalida: "Some of your saved ports were damaged",
     linha_invalida_texto: "Everything that could be read is in the list. A copy of the original file was saved to:\n{arquivo}",
     erro_cadastro: "Couldn't read your saved ports",
-    erro_cadastro_texto: "To protect them, nothing will be saved. Close the app and try again.",
+    erro_cadastro_texto: "To protect them, nothing will be saved. Choose \"Exit\" in the icon next to the clock and open the app \
+        again.",
     erro_iniciar: "The app couldn't start.",
+    erro_agora_nao: "Couldn't save your choice. The app may ask again the next time it's opened",
+    menu_abrir: "&Open",
+    menu_ajuda: "&Help and about",
+    menu_sair: "E&xit",
+    na_bandeja: [
+        "The app is still running",
+        "It stays next to the clock and tells you if a port you added fails. To close it, choose \"Exit\" in the icon's menu.",
+    ],
+    falha: ["A USB port failed", "Something failed in {nome}. Click here to open the app and test the port."],
+    ajuda: "To add ports, choose \"Add ports\" and plug a flash drive into one port at a time. The app finds the port and asks \
+        you to name it.\n\n\
+        To test, select a port, choose \"Test port\" and follow the instructions.\n\n\
+        When you close the window, the app stays next to the clock and tells you if a port you added fails.\n\n\
+        Your port names and history stay on this computer. Nothing is sent.",
 };
 
 // Português (idioma primário 0x16) se a interface do Windows estiver em português.
@@ -589,13 +650,15 @@ pub fn main() {
 
 unsafe fn rodar() -> Result<()> {
     unsafe {
-        // Já está aberto? Traz a janela, ou a pergunta aberta sobre ela, para a frente.
+        // Aberto com o Windows: só o ícone na bandeja.
+        let na_bandeja = std::env::args_os().any(|a| a == "--bandeja");
+        // Já está aberto? Pede para a outra cópia mostrar a janela, mesmo escondida.
         // ponytail: sem mutex; abrir duas vezes no mesmo milissegundo ainda cria duas cópias.
         if let Ok(outra) = FindWindowW(w!("UsbPortas"), PCWSTR::null()) {
-            if IsIconic(outra).as_bool() {
-                _ = ShowWindow(outra, SW_RESTORE);
+            if !na_bandeja {
+                _ = AllowSetForegroundWindow(ASFW_ANY);
+                _ = PostMessageW(Some(outra), WM_MOSTRAR, WPARAM(0), LPARAM(0));
             }
-            _ = SetForegroundWindow(GetLastActivePopup(outra));
             return Ok(());
         }
 
@@ -607,6 +670,7 @@ unsafe fn rodar() -> Result<()> {
         let controles =
             INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
         _ = InitCommonControlsEx(&controles);
+        BARRA_CRIADA.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
         let instancia: HINSTANCE = GetModuleHandleW(None)?.into();
         // Classe própria só para a instância única achar a janela; o resto é de um diálogo comum.
         RegisterClassW(&WNDCLASSW {
@@ -631,12 +695,22 @@ unsafe fn rodar() -> Result<()> {
             Ok((entradas, invalida)) => (entradas, invalida, None),
             Err(erro) => (vec![], false, Some(erro)),
         };
-        let vazio = entradas.is_empty();
+        let bloqueado = erro.is_some();
+        let ao_mostrar = if let Some(erro) = erro {
+            Some((t.erro_cadastro, format!("{}\n\n{erro}", t.erro_cadastro_texto), TD_ERROR_ICON))
+        } else if invalida {
+            let texto = t.linha_invalida_texto.replace("{arquivo}", &bak.to_string_lossy());
+            Some((t.linha_invalida, texto, TD_WARNING_ICON))
+        } else {
+            None
+        };
+        // Se não der para ler, o app só pergunta de novo.
+        let ignoradas = ler_ignoradas(&pasta).unwrap_or_default();
         let historico = ler_historico(&pasta);
         APP.set(Some(App {
             pasta,
             entradas,
-            bloqueado: erro.is_some(),
+            bloqueado,
             pedidos,
             resultados,
             leitura: None,
@@ -647,7 +721,11 @@ unsafe fn rodar() -> Result<()> {
             dispensadas: BTreeMap::new(),
             fila: VecDeque::new(),
             atual: None,
-            ignoradas: vec![],
+            ignoradas,
+            baloes: Baloes::default(),
+            balao: None,
+            suspensao: Suspensao::default(),
+            ao_mostrar,
             erro_historico: historico.is_err(),
             historico: historico.unwrap_or_default(),
             teste: None,
@@ -655,21 +733,14 @@ unsafe fn rodar() -> Result<()> {
             tela: Tela::default(),
         }));
         atualizar(hwnd);
-        _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        if let Some(erro) = erro {
-            if let Ok(botao) = GetDlgItem(Some(hwnd), ID_CADASTRAR) {
-                _ = EnableWindow(botao, false);
-            }
-            let texto = format!("{}\n\n{erro}", t.erro_cadastro_texto);
-            perguntar(hwnd, TD_ERROR_ICON, t.erro_cadastro, &texto, &[]);
-        } else {
-            if vazio && let Ok(botao) = GetDlgItem(Some(hwnd), ID_CADASTRAR) {
-                SendMessageW(hwnd, WM_NEXTDLGCTL, Some(WPARAM(botao.0 as usize)), Some(LPARAM(1)));
-            }
-            if invalida {
-                let texto = t.linha_invalida_texto.replace("{arquivo}", &bak.to_string_lossy());
-                perguntar(hwnd, TD_WARNING_ICON, t.linha_invalida, &texto, &[]);
-            }
+        if bloqueado && let Ok(botao) = GetDlgItem(Some(hwnd), ID_CADASTRAR) {
+            _ = EnableWindow(botao, false);
+        }
+        // Sem ícone, a janela aparece mesmo com --bandeja: o app nunca fica escondido sem saída.
+        // ponytail: se o Explorer demorar ao iniciar o Windows, a janela aparece; esperar o
+        // TaskbarCreated se isso acontecer na prática.
+        if !criar_icone(hwnd) || !na_bandeja {
+            mostrar(hwnd);
         }
 
         let mut msg = MSG::default();
@@ -766,6 +837,41 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 return 0; // a resposta padrão deixa o Windows seguir
             }
             WM_LEITURA => chegou_leitura(hwnd),
+            WM_MOSTRAR => mostrar(hwnd),
+            WM_BANDEJA => match lparam.0 as u32 & 0xFFFF {
+                NIN_SELECT | NIN_KEYSELECT => mostrar(hwnd),
+                NIN_BALLOONUSERCLICK => {
+                    let entrada = com_app(|app| app.balao).flatten();
+                    mostrar(hwnd);
+                    if let Some(entrada) = entrada {
+                        selecionar(hwnd, entrada);
+                    }
+                }
+                // A posição vem em duas metades de 16 bits com sinal.
+                WM_CONTEXTMENU => menu(hwnd, wparam.0 as i16 as i32, (wparam.0 >> 16) as i16 as i32),
+                _ => {}
+            },
+            _ if msg == BARRA_CRIADA.load(Relaxed) => {
+                if !criar_icone(hwnd) && !IsWindowVisible(hwnd).as_bool() {
+                    mostrar(hwnd);
+                }
+            }
+            WM_POWERBROADCAST => {
+                match wparam.0 as u32 {
+                    PBT_APMSUSPEND => _ = com_app(|app| {
+                        app.suspensao.suspender();
+                        // O prazo passaria com o computador dormindo.
+                        app.teste.as_mut().map(Teste::cancelar)
+                    }),
+                    // O que mudou durante a suspensão é visto logo, enquanto ainda é ignorado.
+                    PBT_APMRESUMEAUTOMATIC => _ = com_app(|app| {
+                        app.suspensao.voltar(SystemTime::now());
+                        app.pedidos.send(Pedido::Mudou)
+                    }),
+                    _ => {}
+                }
+                return 0;
+            }
             WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == ID_CADASTRAR => {
                 if com_app(|app| app.cadastrando) == Some(true) {
                     concluir_cadastro(hwnd);
@@ -813,12 +919,197 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 }
                 return 0;
             }
-            WM_CLOSE => _ = DestroyWindow(hwnd),
-            WM_DESTROY => PostQuitMessage(0),
+            WM_CLOSE => fechar(hwnd),
+            WM_ENDSESSION if wparam.0 != 0 => sair(hwnd),
+            WM_DESTROY => sair(hwnd),
             _ => return 0,
         }
     }
     1
+}
+
+unsafe fn icone_do_app(pequeno: bool) -> HICON {
+    unsafe {
+        let (cx, cy) = if pequeno { (SM_CXSMICON, SM_CYSMICON) } else { (SM_CXICON, SM_CYICON) };
+        let (cx, cy) = (GetSystemMetrics(cx), GetSystemMetrics(cy));
+        let instancia = GetModuleHandleW(None).map(Into::into).ok();
+        LoadImageW(instancia, recurso(1), IMAGE_ICON, cx, cy, LR_SHARED).map(|i| HICON(i.0)).unwrap_or_default()
+    }
+}
+
+/// Base para todas as chamadas da bandeja.
+fn na_bandeja(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
+}
+
+/// Copia o que couber e deixa o zero do fim.
+fn copiar(texto: &str, destino: &mut [u16]) {
+    let cabe = destino.len() - 1;
+    for (para, de) in destino[..cabe].iter_mut().zip(texto.encode_utf16()) {
+        *para = de;
+    }
+}
+
+/// Cria o ícone ou confirma que ele ainda existe. Falso se a bandeja não aceitou.
+unsafe fn criar_icone(hwnd: HWND) -> bool {
+    unsafe {
+        let mut dados = na_bandeja(hwnd);
+        dados.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP | NIF_MESSAGE;
+        dados.uCallbackMessage = WM_BANDEJA;
+        dados.hIcon = icone_do_app(true);
+        copiar(textos().titulo, &mut dados.szTip);
+        // O TaskbarCreated também chega ao mudar a escala, com o ícone ainda lá: NIM_ADD falharia.
+        let criou = Shell_NotifyIconW(NIM_MODIFY, &dados).as_bool() || Shell_NotifyIconW(NIM_ADD, &dados).as_bool();
+        // Versão 4: avisa também a escolha pelo teclado e a posição do menu.
+        dados.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        _ = Shell_NotifyIconW(NIM_SETVERSION, &dados);
+        criou
+    }
+}
+
+/// `entrada` é a que o clique no balão seleciona.
+unsafe fn mostrar_balao(hwnd: HWND, titulo: &str, texto: &str, entrada: Option<u64>) -> bool {
+    com_app(|app| app.balao = entrada);
+    unsafe {
+        let mut dados = na_bandeja(hwnd);
+        dados.uFlags = NIF_INFO;
+        dados.dwInfoFlags = if entrada.is_some() { NIIF_WARNING } else { NIIF_INFO };
+        copiar(titulo, &mut dados.szInfoTitle);
+        copiar(texto, &mut dados.szInfo);
+        Shell_NotifyIconW(NIM_MODIFY, &dados).as_bool()
+    }
+}
+
+unsafe fn menu(hwnd: HWND, x: i32, y: i32) {
+    let t = textos();
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        // Com um diálogo aberto, fechar a ajuda religaria a janela por baixo dele.
+        let ajuda = if IsWindowEnabled(hwnd).as_bool() { MF_STRING } else { MF_GRAYED };
+        for (id, estilo, texto) in
+            [(MENU_ABRIR, MF_STRING, t.menu_abrir), (MENU_AJUDA, ajuda, t.menu_ajuda), (MENU_SAIR, MF_STRING, t.menu_sair)]
+        {
+            _ = AppendMenuW(menu, estilo, id, &HSTRING::from(texto));
+        }
+        // Sem isto, o menu não fecha ao clicar fora.
+        _ = SetForegroundWindow(GetLastActivePopup(hwnd));
+        let escolha = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, x, y, None, hwnd, None).0 as usize;
+        _ = DestroyMenu(menu);
+        match escolha {
+            MENU_ABRIR => mostrar(hwnd),
+            // Um diálogo pode ter aberto com o menu na tela.
+            MENU_AJUDA if IsWindowEnabled(hwnd).as_bool() => {
+                let titulo = format!("{} {}", t.titulo, env!("CARGO_PKG_VERSION"));
+                perguntar(hwnd, TD_INFORMATION_ICON, &titulo, t.ajuda, &[]);
+            }
+            MENU_SAIR => sair(hwnd),
+            _ => {}
+        }
+    }
+}
+
+/// Mostra a janela, ou o diálogo aberto sobre ela, na frente.
+unsafe fn mostrar(hwnd: HWND) {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            // O que foi plugado com a janela escondida só vira pergunta se ainda estiver lá.
+            com_app(|app| {
+                let portas = app.leitura.iter().flat_map(|l| &l.portas);
+                let ocupadas: Vec<&String> =
+                    portas.filter(|p| p.conexao.as_ref().is_ok_and(|c| c.status != 0)).map(|p| &p.local).collect();
+                app.fila.retain(|f| ocupadas.contains(&f));
+            });
+        }
+        _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+        _ = SetForegroundWindow(GetLastActivePopup(hwnd));
+        if !IsWindowEnabled(hwnd).as_bool() {
+            return;
+        }
+        if com_app(|app| app.entradas.is_empty() && !app.bloqueado) == Some(true)
+            && let Ok(botao) = GetDlgItem(Some(hwnd), ID_CADASTRAR)
+        {
+            SendMessageW(hwnd, WM_NEXTDLGCTL, Some(WPARAM(botao.0 as usize)), Some(LPARAM(1)));
+        }
+        if let Some((titulo, texto, icone)) = com_app(|app| app.ao_mostrar.take()).flatten() {
+            perguntar(hwnd, icone, titulo, &texto, &[]);
+        }
+        // Pode haver pergunta esperando.
+        _ = PostMessageW(Some(hwnd), WM_LEITURA, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// O X só esconde a janela, se houver ícone na bandeja para trazê-la de volta.
+unsafe fn fechar(hwnd: HWND) {
+    let t = textos();
+    unsafe {
+        if !IsWindowEnabled(hwnd).as_bool() {
+            _ = SetForegroundWindow(GetLastActivePopup(hwnd));
+            return;
+        }
+        if !criar_icone(hwnd) {
+            sair(hwnd);
+        }
+        com_app(|app| {
+            if app.cadastrando {
+                parar_cadastro(app);
+            }
+        });
+        _ = ShowWindow(hwnd, SW_HIDE);
+        atualizar(hwnd);
+        // Só na primeira vez neste computador. Se a marca não puder ser gravada, avisa de novo.
+        let Some(pasta) = com_app(|app| app.pasta.clone()) else { return };
+        let marca = pasta.join("avisou-bandeja");
+        if !marca.exists() && mostrar_balao(hwnd, t.na_bandeja[0], t.na_bandeja[1], None) {
+            _ = std::fs::create_dir_all(&pasta).and_then(|_| std::fs::write(marca, ""));
+        }
+    }
+}
+
+/// Encerra na hora, mesmo com um diálogo aberto: tudo já está gravado, menos a falha de teste que
+/// ainda espera resposta. Ela é gravada como se a pessoa tivesse apertado Esc na pergunta.
+unsafe fn sair(hwnd: HWND) -> ! {
+    com_app(|app| {
+        let Some(espera) = app.espera.take() else { return };
+        let nao_reagiu = espera.first().is_some_and(|r| r.tipo == Tipo::NaoReagiu);
+        let resposta = if nao_reagiu { Resposta::NaoPluguei } else { Resposta::NaoSei };
+        responder(espera, resposta).1.into_iter().for_each(|r| registrar(app, r));
+    });
+    _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &na_bandeja(hwnd)) };
+    std::process::exit(0)
+}
+
+/// A janela, ou um diálogo dela, está visível e em uso.
+unsafe fn na_frente(hwnd: HWND) -> bool {
+    unsafe {
+        IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == hwnd
+    }
+}
+
+/// Seleciona a entrada na lista, se ela ainda existe, e leva o foco para lá.
+unsafe fn selecionar(hwnd: HWND, entrada: u64) {
+    let linha = com_app(|app| app.tela.linhas.iter().position(|l| l.id == entrada)).flatten();
+    unsafe {
+        if let Some(linha) = linha {
+            marcar_linha(hwnd, linha);
+            // Com um diálogo aberto, o foco é dele.
+            if IsWindowEnabled(hwnd).as_bool()
+                && let Ok(lista) = GetDlgItem(Some(hwnd), ID_LISTA)
+            {
+                SendMessageW(hwnd, WM_NEXTDLGCTL, Some(WPARAM(lista.0 as usize)), Some(LPARAM(1)));
+            }
+        }
+    }
+}
+
+unsafe fn marcar_linha(hwnd: HWND, linha: usize) {
+    unsafe {
+        let estado = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+        let item = LVITEMW { state: estado, stateMask: estado, ..Default::default() };
+        lista(hwnd, LVM_SETITEMSTATE, linha, &raw const item as isize);
+        lista(hwnd, LVM_ENSUREVISIBLE, linha, 0);
+    }
 }
 
 /// Textos, ícone, colunas e grupos: o que não muda depois de aberta.
@@ -836,12 +1127,9 @@ unsafe fn montar(hwnd: HWND) {
         for (id, texto) in botoes {
             _ = SetDlgItemTextW(hwnd, id, &HSTRING::from(texto));
         }
-        for (tipo, cx, cy) in [(ICON_SMALL, SM_CXSMICON, SM_CYSMICON), (ICON_BIG, SM_CXICON, SM_CYICON)] {
-            let instancia = GetModuleHandleW(None).map(Into::into).ok();
-            let (cx, cy) = (GetSystemMetrics(cx), GetSystemMetrics(cy));
-            if let Ok(icone) = LoadImageW(instancia, recurso(1), IMAGE_ICON, cx, cy, LR_SHARED) {
-                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(tipo as usize)), Some(LPARAM(icone.0 as isize)));
-            }
+        for tipo in [ICON_SMALL, ICON_BIG] {
+            let icone = icone_do_app(tipo == ICON_SMALL);
+            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(tipo as usize)), Some(LPARAM(icone.0 as isize)));
         }
 
         let estilo = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
@@ -1097,7 +1385,9 @@ unsafe fn mostrar_caixa(hwnd: HWND, antes: Option<&Caixa>, caixa: Option<&Caixa>
         }
         arrumar(hwnd);
         for (i, id) in ids.into_iter().enumerate() {
-            if agora[i] != antes[i]
+            // Na bandeja, o leitor de tela não fala de uma janela escondida.
+            if IsWindowVisible(hwnd).as_bool()
+                && agora[i] != antes[i]
                 && !agora[i].is_empty()
                 && let Ok(controle) = GetDlgItem(Some(hwnd), id)
             {
@@ -1108,11 +1398,17 @@ unsafe fn mostrar_caixa(hwnd: HWND, antes: Option<&Caixa>, caixa: Option<&Caixa>
 }
 
 unsafe fn chegou_leitura(hwnd: HWND) {
+    let na_frente = unsafe { na_frente(hwnd) };
+    let mut avisar = vec![];
     com_app(|app| {
         while let Ok((horario, resultado)) = app.resultados.try_recv() {
             app.erro_de_leitura = resultado.is_err();
             let Ok(leitura) = resultado else { continue };
             let mut eventos = app.motor.comparar(horario, &leitura.portas, &app.entradas);
+            if app.suspensao.ignorar(horario) {
+                app.leitura = Some(leitura);
+                continue;
+            }
             for evento in &eventos {
                 if matches!(evento.tipo, Tipo::Conectou { .. }) {
                     app.conexoes.insert(evento.porta.clone(), horario);
@@ -1129,6 +1425,14 @@ unsafe fn chegou_leitura(hwnd: HWND) {
             }
             for evento in &eventos {
                 if let Some(entrada) = app.entradas.iter().find(|e| e.portas.contains(&evento.porta)).map(|e| e.id) {
+                    let testada = app.teste.as_ref().is_some_and(|t| t.entrada == entrada);
+                    if matches!(evento.tipo, Tipo::Falhou { .. })
+                        && !na_frente
+                        && !testada
+                        && app.baloes.pode_mostrar(entrada, horario)
+                    {
+                        avisar.push(entrada);
+                    }
                     let (tipo, dispositivo) = (evento.tipo, evento.dispositivo.clone());
                     registrar(app, Registro { horario, entrada, tipo, dispositivo, origem: Origem::Lido });
                 }
@@ -1154,10 +1458,18 @@ unsafe fn chegou_leitura(hwnd: HWND) {
         }
     });
     unsafe { atualizar(hwnd) };
+    for id in avisar {
+        let nome = com_app(|app| app.entradas.iter().find(|e| e.id == id).map(nome_e_local)).flatten();
+        let [titulo, texto] = textos().falha;
+        unsafe { mostrar_balao(hwnd, titulo, &texto.replace("{nome}", &nome.unwrap_or_default()), Some(id)) };
+    }
 
     // As leituras continuam chegando com a pergunta aberta: só uma por vez.
     let proxima = || {
         let minimizada = unsafe { IsIconic(hwnd) }.as_bool();
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return None;
+        }
         com_app(|app| {
             if app.atual.is_some() || app.teste.is_some() || minimizada && !app.cadastrando {
                 return None;
@@ -1206,11 +1518,15 @@ unsafe fn iniciar_cadastro(hwnd: HWND) {
     unsafe { atualizar(hwnd) };
 }
 
+fn parar_cadastro(app: &mut App) {
+    app.cadastrando = false;
+    app.fila.clear();
+    _ = app.pedidos.send(Pedido::Continuo(false));
+}
+
 unsafe fn concluir_cadastro(hwnd: HWND) {
     let fixas = com_app(|app| {
-        app.cadastrando = false;
-        app.fila.clear();
-        _ = app.pedidos.send(Pedido::Continuo(false));
+        parar_cadastro(app);
         let Some(leitura) = &app.leitura else { return vec![] };
         // Teclado e mouse ficaram plugados: oferece a entrada deles, sem desconectar nada.
         juntar(&leitura.portas)
@@ -1259,7 +1575,15 @@ unsafe fn gravar(hwnd: HWND, titulo_do_erro: &str, mudar: impl FnOnce(&mut Vec<E
     let gravou = com_app(|app| {
         let mut entradas = app.entradas.clone();
         mudar(&mut entradas);
-        gravar_entradas(&app.pasta, &entradas).map(|_| app.entradas = entradas)
+        gravar_entradas(&app.pasta, &entradas)?;
+        // A porta ganhou um nome: "Agora não" não vale mais, nem se ela for removida depois.
+        let antes = app.ignoradas.len();
+        app.ignoradas.retain(|i| !entradas.iter().any(|e| e.portas.contains(i)));
+        if app.ignoradas.len() != antes {
+            _ = gravar_ignoradas(&app.pasta, &app.ignoradas);
+        }
+        app.entradas = entradas;
+        Ok::<_, std::io::Error>(())
     });
     unsafe {
         if let Some(Err(erro)) = gravou {
@@ -1363,11 +1687,16 @@ unsafe fn cadastrar_porta(hwnd: HWND, porta: &str, fixo: Option<usize>) {
                 }
             }
             // A pessoa pulou.
-            com_app(|app| {
-                if !app.cadastrando {
-                    app.ignoradas.extend(portas);
+            let guardou = com_app(|app| {
+                if app.cadastrando {
+                    return Ok(());
                 }
+                app.ignoradas.extend(portas);
+                gravar_ignoradas(&app.pasta, &app.ignoradas)
             });
+            if let Some(Err(erro)) = guardou {
+                unsafe { perguntar(hwnd, TD_WARNING_ICON, t.erro_agora_nao, &erro.to_string(), &[]) };
+            }
         }
     }
 }
@@ -1948,10 +2277,7 @@ unsafe fn atualizar(hwnd: HWND) {
         }
         // Refazer a lista perde a seleção.
         if refazer && let Some(i) = tela.linhas.iter().position(|l| Some(l.id) == marcada) {
-            let estado = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
-            let item = LVITEMW { state: estado, stateMask: estado, ..Default::default() };
-            lista(hwnd, LVM_SETITEMSTATE, i, &raw const item as isize);
-            lista(hwnd, LVM_ENSUREVISIBLE, i, 0);
+            marcar_linha(hwnd, i);
         }
         ligar_botoes(hwnd);
     }

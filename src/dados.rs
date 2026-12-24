@@ -9,6 +9,7 @@ use crate::motor::{Dispositivo, Tipo};
 
 const ENTRADAS: &str = "entradas.tsv";
 const HISTORICO: &str = "historico.tsv";
+const IGNORADAS: &str = "ignoradas.tsv";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entrada {
@@ -77,13 +78,33 @@ pub fn gravar_entradas(pasta: &Path, entradas: &[Entrada]) -> io::Result<()> {
         let erro = format!("entrada {}: id ou porta repetida, ou nenhuma porta", entradas[i].id);
         return Err(io::Error::new(ErrorKind::InvalidInput, erro));
     }
+    trocar_arquivo(pasta, ENTRADAS, &entradas.iter().map(Entrada::linha).collect::<String>())
+}
+
+/// Portas (`Porta::local`) em que a pessoa escolheu "Agora não", uma por linha. Linha danificada é
+/// ignorada: no pior caso, o app pergunta de novo.
+pub fn ler_ignoradas(pasta: &Path) -> io::Result<Vec<String>> {
+    let texto = ler_arquivo(&pasta.join(IGNORADAS))?;
+    let boa = |l: &&str| !l.trim().is_empty() && !l.contains(|c: char| c == char::REPLACEMENT_CHARACTER || c.is_control());
+    Ok(texto.lines().filter(boa).map(String::from).collect())
+}
+
+/// Se o arquivo que já existe não puder ser lido, dá erro e não grava por cima.
+pub fn gravar_ignoradas(pasta: &Path, portas: &[String]) -> io::Result<()> {
+    ler_ignoradas(pasta)?;
+    trocar_arquivo(pasta, IGNORADAS, &portas.iter().map(|p| montar_linha(&[p])).collect::<String>())
+}
+
+/// Grava em um arquivo temporário e renomeia: se o app fechar no meio, o antigo continua inteiro.
+fn trocar_arquivo(pasta: &Path, nome: &str, texto: &str) -> io::Result<()> {
     fs::create_dir_all(pasta)?;
-    let temporario = pasta.join("entradas.tmp");
+    let destino = pasta.join(nome);
+    let temporario = destino.with_extension("tmp");
     let mut arquivo = File::create(&temporario)?;
-    arquivo.write_all(entradas.iter().map(Entrada::linha).collect::<String>().as_bytes())?;
+    arquivo.write_all(texto.as_bytes())?;
     arquivo.sync_all()?;
     drop(arquivo);
-    fs::rename(temporario, pasta.join(ENTRADAS))
+    fs::rename(temporario, destino)
 }
 
 pub fn ler_historico(pasta: &Path) -> io::Result<Vec<Registro>> {
@@ -350,6 +371,29 @@ mod tests {
         assert_eq!(ler_entradas(&p).unwrap().0.len(), 1);
         // Já apagado: não é erro.
         apagar_historico(&p).unwrap();
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn grava_e_le_ignoradas_mesmo_com_arquivo_danificado() {
+        let p = pasta("ignoradas");
+        assert_eq!(ler_ignoradas(&p).unwrap(), [""; 0]);
+        let portas = ["PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(7)".to_string(), "B#USB(2)".to_string()];
+        gravar_ignoradas(&p, &portas).unwrap();
+        assert_eq!(ler_ignoradas(&p).unwrap(), portas);
+        assert!(!p.join("ignoradas.tmp").exists());
+
+        fs::write(p.join(IGNORADAS), b"A#USB(1)\r\n\n  \nA#U\xFFB(2)\nA#\0USB(3)\nA\tB\nB#USB(2)").unwrap();
+        assert_eq!(ler_ignoradas(&p).unwrap(), ["A#USB(1)", "B#USB(2)"]);
+        gravar_ignoradas(&p, &portas[..1]).unwrap();
+        assert_eq!(ler_ignoradas(&p).unwrap(), portas[..1]);
+
+        // Não dá para ler: erro, sem gravar por cima.
+        fs::remove_file(p.join(IGNORADAS)).unwrap();
+        fs::create_dir(p.join(IGNORADAS)).unwrap();
+        assert!(ler_ignoradas(&p).is_err());
+        assert!(gravar_ignoradas(&p, &portas).is_err());
+        assert!(!p.join("ignoradas.tmp").exists());
         fs::remove_dir_all(p).unwrap();
     }
 

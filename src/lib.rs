@@ -1,3 +1,4 @@
+pub mod avisos;
 pub mod dados;
 #[cfg(windows)]
 pub mod leitura;
