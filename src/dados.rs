@@ -106,6 +106,13 @@ pub fn acrescentar_historico(pasta: &Path, registro: &Registro) -> io::Result<()
     arquivo.write_all(linha.as_bytes())
 }
 
+pub fn apagar_historico(pasta: &Path) -> io::Result<()> {
+    match fs::remove_file(pasta.join(HISTORICO)) {
+        Err(erro) if erro.kind() != ErrorKind::NotFound => Err(erro),
+        _ => Ok(()),
+    }
+}
+
 /// Um byte estragado invalida só a linha dele, não o arquivo.
 fn ler_arquivo(caminho: &Path) -> io::Result<String> {
     match fs::read(caminho) {
@@ -336,6 +343,13 @@ mod tests {
         registros.iter().for_each(|r| acrescentar_historico(&p, r).unwrap());
         registros[0].dispositivo.nome = Some("Pen drive azul".into());
         assert_eq!(ler_historico(&p).unwrap(), registros);
+
+        gravar_entradas(&p, &[entrada(7, "a", &["X"])]).unwrap();
+        apagar_historico(&p).unwrap();
+        assert_eq!(ler_historico(&p).unwrap(), []);
+        assert_eq!(ler_entradas(&p).unwrap().0.len(), 1);
+        // Já apagado: não é erro.
+        apagar_historico(&p).unwrap();
         fs::remove_dir_all(p).unwrap();
     }
 

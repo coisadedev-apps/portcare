@@ -1,5 +1,5 @@
-//! Compara leituras seguidas, devolve o que aconteceu em cada porta e aplica a regra de
-//! provável defeito. Não depende do Windows.
+//! Compara leituras seguidas, devolve o que aconteceu em cada porta e aplica as regras
+//! sobre o histórico. Não depende do Windows.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
@@ -9,10 +9,7 @@ use crate::portas::Porta;
 
 const LIMITE_QUEDA_RAPIDA: Duration = Duration::from_secs(2);
 const PERIODO_DO_DEFEITO: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-
-// Bits de `Porta::flags`.
-const OPERANDO_EM_3X: u32 = 1;
-const CAPAZ_DE_3X: u32 = 2;
+const PERIODO_DAS_QUEDAS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Evento {
@@ -33,7 +30,7 @@ pub struct Dispositivo {
 
 impl Dispositivo {
     /// VID zero é "não identificado": nunca é o mesmo que outro.
-    fn mesmo(&self, outro: &Dispositivo) -> bool {
+    pub fn mesmo(&self, outro: &Dispositivo) -> bool {
         self.vid != 0 && (self.vid, self.pid) == (outro.vid, outro.pid)
     }
 }
@@ -56,6 +53,8 @@ pub enum Tipo {
 enum Estado {
     #[default]
     Vazia,
+    /// Deu erro na primeira leitura: o que aparecer depois já podia estar ligado.
+    Desconhecido,
     Conectado(Dispositivo),
     Falha,
 }
@@ -94,6 +93,7 @@ impl Motor {
             // 9 e 10 são passageiros; 6 a 8 não são defeito da entrada. Vale o último estado.
             let saiu = match &acompanhada.estado {
                 Estado::Vazia => false,
+                Estado::Desconhecido => status == 0,
                 Estado::Conectado(d) => matches!(status, 0 | 2..=5) || status == 1 && (d.vid, d.pid) != ids,
                 Estado::Falha => matches!(status, 0 | 1),
             };
@@ -106,11 +106,18 @@ impl Motor {
         for porta in portas {
             let local = &porta.local;
             let estado = &mut self.portas.entry(local.clone()).or_default().estado;
-            let Ok(conexao) = &porta.conexao else { continue };
+            let Ok(conexao) = &porta.conexao else {
+                if !self.iniciado {
+                    *estado = Estado::Desconhecido;
+                }
+                continue;
+            };
             let dispositivo = Dispositivo { vid: conexao.vid, pid: conexao.pid, nome: porta.dispositivo.clone() };
             match (conexao.status, &mut *estado) {
                 // Continua conectado. O nome pode chegar depois da conexão, ou faltar em uma leitura.
                 (1, Estado::Conectado(antes)) => antes.nome = dispositivo.nome.or(antes.nome.take()),
+                (1, Estado::Desconhecido) => *estado = Estado::Conectado(dispositivo),
+                (2..=5, Estado::Desconhecido) => *estado = Estado::Falha,
                 (1, _) => {
                     *estado = Estado::Conectado(dispositivo.clone());
                     let entrada = entradas.iter().find(|e| e.portas.contains(local));
@@ -128,8 +135,7 @@ impl Motor {
                     if queda {
                         registrar(local, &dispositivo, Tipo::QuedaRapida);
                     }
-                    let reduzida = porta.flags.is_some_and(|f| f & CAPAZ_DE_3X != 0 && f & OPERANDO_EM_3X == 0);
-                    registrar(local, &dispositivo, Tipo::Conectou { reduzida });
+                    registrar(local, &dispositivo, Tipo::Conectou { reduzida: porta.reduzida() });
                 }
                 // Uma falha que continua, mesmo trocando de status, conta uma vez.
                 (2..=5, Estado::Falha) => {}
@@ -153,12 +159,8 @@ impl Motor {
 /// funcionou nela depois disso e funcionou em outra no mesmo período.
 /// `historico` na ordem do arquivo.
 pub fn provavel_defeito(entrada: u64, historico: &[Registro], agora: SystemTime) -> bool {
-    let recentes: Vec<_> = historico
-        .iter()
-        .filter(|r| agora.duration_since(r.horario).is_ok_and(|t| t <= PERIODO_DO_DEFEITO))
-        .collect();
-    let falha_aqui = |r: &&Registro| r.entrada == entrada && matches!(r.tipo, Tipo::Falhou { .. } | Tipo::NaoReagiu);
-    let funcionou = |r: &Registro| matches!(r.tipo, Tipo::Conectou { .. });
+    let recentes: Vec<_> = historico.iter().filter(|r| recente(r, agora, PERIODO_DO_DEFEITO)).collect();
+    let falha_aqui = |r: &&Registro| r.entrada == entrada && falhou(r);
 
     recentes.iter().enumerate().any(|(i, ultima)| {
         let do_mesmo = |r: &&&Registro| r.dispositivo.mesmo(&ultima.dispositivo);
@@ -167,6 +169,52 @@ pub fn provavel_defeito(entrada: u64, historico: &[Registro], agora: SystemTime)
             && !recentes[i..].iter().filter(do_mesmo).any(|r| r.entrada == entrada && funcionou(r))
             && recentes.iter().filter(do_mesmo).any(|r| r.entrada != entrada && funcionou(r))
     })
+}
+
+/// Quantas vezes a entrada falhou ou não reagiu em 30 dias, se foram 2 ou mais e algo também
+/// funcionou nela no período. Aqui as falhas sem identificação contam.
+/// `None` se já é provável defeito.
+pub fn instavel(entrada: u64, historico: &[Registro], agora: SystemTime) -> Option<usize> {
+    let recentes = || historico.iter().filter(|r| r.entrada == entrada && recente(r, agora, PERIODO_DO_DEFEITO));
+    let falhas = recentes().filter(|r| falhou(r)).count();
+    (falhas >= 2 && recentes().any(funcionou) && !provavel_defeito(entrada, historico, agora)).then_some(falhas)
+}
+
+/// Quedas rápidas da entrada em 7 dias.
+pub fn quedas_rapidas(entrada: u64, historico: &[Registro], agora: SystemTime) -> usize {
+    let queda = |r: &&Registro| r.entrada == entrada && r.tipo == Tipo::QuedaRapida;
+    historico.iter().filter(queda).filter(|r| recente(r, agora, PERIODO_DAS_QUEDAS)).count()
+}
+
+/// Nas duas últimas conexões desta entrada, o mesmo dispositivo 3.x ligou em velocidade 2.0.
+pub fn reduzida_de_novo(entrada: u64, historico: &[Registro]) -> bool {
+    let mut conexoes = historico.iter().rev().filter(|r| r.entrada == entrada && funcionou(r));
+    let reduzida = Tipo::Conectou { reduzida: true };
+    matches!((conexoes.next(), conexoes.next()), (Some(a), Some(b))
+        if a.tipo == reduzida && b.tipo == reduzida && a.dispositivo.mesmo(&b.dispositivo))
+}
+
+/// Dispositivos identificados que já funcionaram em alguma entrada, do mais recente ao mais antigo.
+pub fn ja_funcionaram(historico: &[Registro]) -> Vec<Dispositivo> {
+    let mut lista: Vec<Dispositivo> = Vec::new();
+    for d in historico.iter().rev().filter(|r| funcionou(r)).map(|r| &r.dispositivo) {
+        if d.vid != 0 && !lista.iter().any(|l| l.mesmo(d)) {
+            lista.push(d.clone());
+        }
+    }
+    lista
+}
+
+fn recente(r: &Registro, agora: SystemTime, periodo: Duration) -> bool {
+    agora.duration_since(r.horario).is_ok_and(|t| t <= periodo)
+}
+
+fn falhou(r: &Registro) -> bool {
+    matches!(r.tipo, Tipo::Falhou { .. } | Tipo::NaoReagiu)
+}
+
+fn funcionou(r: &Registro) -> bool {
+    matches!(r.tipo, Tipo::Conectou { .. })
 }
 
 #[cfg(test)]
@@ -296,6 +344,23 @@ mod tests {
     }
 
     #[test]
+    fn erro_na_primeira_leitura_nao_vira_conexao() {
+        let depois = |status, ids| {
+            let mut com_erro = porta(0, NADA, 0);
+            com_erro.conexao = Err("ocupada".into());
+            rodar(vec![
+                (0, vec![com_erro]),
+                (250, vec![porta(status, ids, 0)]),
+                (5_000, vec![porta(0, NADA, 0)]),
+                (9_000, vec![porta(1, PENDRIVE, 0)]),
+            ])
+        };
+        assert_eq!(depois(1, PENDRIVE), [(5_000, Tipo::Desconectou), (9_000, CONECTOU)]);
+        assert_eq!(depois(2, NADA), [(9_000, CONECTOU)]);
+        assert_eq!(depois(0, NADA), [(9_000, CONECTOU)]);
+    }
+
+    #[test]
     fn nome_que_chega_depois_aparece_na_desconexao() {
         let mut motor = Motor::default();
         let mut com_nome = porta(1, PENDRIVE, 0);
@@ -357,24 +422,29 @@ mod tests {
         assert_eq!(eventos, [(250, CONECTOU), (750, Tipo::Desconectou), (1_000, CONECTOU)]);
     }
 
+    const FALHOU: Tipo = Tipo::Falhou { status: 2 };
+
+    /// (dia, entrada, evento, dispositivo). Hoje é o dia 100 e a entrada avaliada é a 1.
+    type Linha = (u64, u64, Tipo, (u16, u16));
+
+    fn dia(d: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(d * 24 * 60 * 60)
+    }
+
+    fn historico(linhas: &[Linha]) -> Vec<Registro> {
+        let registro = |&(d, entrada, tipo, (vid, pid)): &Linha| Registro {
+            horario: dia(d),
+            entrada,
+            tipo,
+            dispositivo: Dispositivo { vid, pid, nome: None },
+            origem: Origem::Informado,
+        };
+        linhas.iter().map(registro).collect()
+    }
+
     #[test]
     fn provavel_defeito_exige_todas_as_condicoes() {
-        const FALHOU: Tipo = Tipo::Falhou { status: 2 };
-        // (dia, entrada, evento, dispositivo). Hoje é o dia 100 e a entrada avaliada é a 1.
-        let defeito = |linhas: &[(u64, u64, Tipo, (u16, u16))]| {
-            let dia = |d: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(d * 24 * 60 * 60);
-            let historico: Vec<_> = linhas
-                .iter()
-                .map(|&(d, entrada, tipo, (vid, pid))| Registro {
-                    horario: dia(d),
-                    entrada,
-                    tipo,
-                    dispositivo: Dispositivo { vid, pid, nome: None },
-                    origem: Origem::Informado,
-                })
-                .collect();
-            provavel_defeito(1, &historico, dia(100))
-        };
+        let defeito = |linhas: &[Linha]| provavel_defeito(1, &historico(linhas), dia(100));
         let fora = (95, 2, CONECTOU, PENDRIVE);
 
         assert!(defeito(&[(90, 1, FALHOU, PENDRIVE), fora, (96, 1, Tipo::NaoReagiu, PENDRIVE)]));
@@ -399,5 +469,55 @@ mod tests {
         // VID zero não entra na regra.
         assert!(!defeito(&[(90, 1, FALHOU, NADA), (95, 2, CONECTOU, NADA), (96, 1, FALHOU, NADA)]));
         assert!(!defeito(&[(90, 1, FALHOU, NADA), fora, (96, 1, FALHOU, PENDRIVE)]));
+    }
+
+    #[test]
+    fn instavel_precisa_de_duas_falhas_e_uma_conexao() {
+        let vezes = |linhas: &[Linha]| instavel(1, &historico(linhas), dia(100));
+        let aqui = (80, 1, CONECTOU, MOUSE);
+        // Falhas sem identificação contam.
+        assert_eq!(vezes(&[aqui, (90, 1, FALHOU, NADA), (91, 1, Tipo::NaoReagiu, NADA)]), Some(2));
+        assert_eq!(vezes(&[aqui, (90, 1, FALHOU, NADA)]), None);
+        assert_eq!(vezes(&[aqui, (90, 1, FALHOU, NADA), (91, 2, FALHOU, NADA)]), None);
+        assert_eq!(vezes(&[aqui, (69, 1, FALHOU, NADA), (91, 1, FALHOU, NADA)]), None);
+        // Nada funcionou nela no período.
+        assert_eq!(vezes(&[(90, 1, FALHOU, NADA), (91, 1, FALHOU, NADA)]), None);
+        assert_eq!(vezes(&[(60, 1, CONECTOU, MOUSE), (90, 1, FALHOU, NADA), (91, 1, FALHOU, NADA)]), None);
+        assert_eq!(vezes(&[(80, 2, CONECTOU, MOUSE), (90, 1, FALHOU, NADA), (91, 1, FALHOU, NADA)]), None);
+        // Provável defeito vem antes.
+        let defeito = [aqui, (90, 1, FALHOU, PENDRIVE), (91, 1, FALHOU, PENDRIVE), (92, 2, CONECTOU, PENDRIVE)];
+        assert_eq!(vezes(&defeito), None);
+        assert_eq!(vezes(&defeito[..3]), Some(2));
+    }
+
+    #[test]
+    fn quedas_so_da_entrada_e_em_7_dias() {
+        let queda = |d, entrada| (d, entrada, Tipo::QuedaRapida, PENDRIVE);
+        let linhas = [queda(92, 1), queda(93, 1), queda(94, 2), queda(99, 1), (99, 1, CONECTOU, PENDRIVE)];
+        assert_eq!(quedas_rapidas(1, &historico(&linhas), dia(100)), 2);
+    }
+
+    #[test]
+    fn velocidade_reduzida_que_se_repete() {
+        const REDUZIDA: Tipo = Tipo::Conectou { reduzida: true };
+        let repetiu = |linhas: &[Linha]| reduzida_de_novo(1, &historico(linhas));
+        let uma = (90, 1, REDUZIDA, PENDRIVE);
+        assert!(repetiu(&[uma, (90, 1, Tipo::Desconectou, PENDRIVE), (91, 2, CONECTOU, PENDRIVE), uma]));
+        assert!(!repetiu(&[uma]));
+        assert!(!repetiu(&[uma, (91, 1, CONECTOU, PENDRIVE), uma]));
+        assert!(!repetiu(&[(90, 1, REDUZIDA, MOUSE), uma]));
+    }
+
+    #[test]
+    fn lista_do_que_ja_funcionou() {
+        let linhas = [
+            (90, 1, CONECTOU, PENDRIVE),
+            (91, 2, CONECTOU, MOUSE),
+            (92, 2, CONECTOU, PENDRIVE),
+            (93, 1, CONECTOU, NADA),
+            (94, 1, FALHOU, (1, 1)),
+        ];
+        let ids: Vec<_> = ja_funcionaram(&historico(&linhas)).iter().map(|d| (d.vid, d.pid)).collect();
+        assert_eq!(ids, [PENDRIVE, MOUSE]);
     }
 }

@@ -3,3 +3,4 @@ pub mod dados;
 pub mod leitura;
 pub mod motor;
 pub mod portas;
+pub mod teste;

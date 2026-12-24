@@ -18,8 +18,12 @@ BEGIN
     LTEXT "", 101, 0, 0, 10, 10, SS_NOPREFIX
     CONTROL "", 102, WC_LISTVIEW, LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 0, 0, 10, 10
     PUSHBUTTON "", 103, 0, 0, 10, 10
-    // Desligado até a Tarefa 4.
+    // Ligados com uma entrada selecionada.
     PUSHBUTTON "", 104, 0, 0, 10, 10, WS_DISABLED
+    PUSHBUTTON "", 105, 0, 0, 10, 10, WS_DISABLED
+    PUSHBUTTON "", 106, 0, 0, 10, 10, WS_DISABLED
+    // Ligado se houver histórico.
+    PUSHBUTTON "", 107, 0, 0, 10, 10, WS_DISABLED
 END
 
 // Nome, local e USB-C de uma entrada.
@@ -35,4 +39,14 @@ BEGIN
     AUTOCHECKBOX "", 206, 124, 116, 108, 13
     DEFPUSHBUTTON "", IDOK, 118, 152, 55, 15
     PUSHBUTTON "", IDCANCEL, 177, 152, 55, 15
+END
+
+// Texto e lista: histórico de uma entrada e escolha do dispositivo que falhou.
+300 DIALOGEX 0, 0, 340, 214
+STYLE WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "", 301, 8, 8, 324, 62, SS_NOPREFIX
+    LISTBOX 302, 8, 74, 324, 112, LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON "", IDOK, 277, 192, 55, 15
 END

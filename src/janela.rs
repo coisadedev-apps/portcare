@@ -1,24 +1,34 @@
-//! Janela principal e cadastro guiado.
+//! Janela principal, cadastro guiado, teste e histórico.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use usb_portas::dados::{Entrada, Local, gravar_entradas, ler_entradas, novo_id};
+use usb_portas::dados::{
+    Entrada, Local, Origem, Registro, acrescentar_historico, apagar_historico, gravar_entradas, ler_entradas,
+    ler_historico, novo_id,
+};
 use usb_portas::leitura::{self, Leitura};
-use usb_portas::motor::{Motor, Tipo};
-use usb_portas::portas::{self, Porta, juntar};
+use usb_portas::motor::{
+    Dispositivo, Motor, Tipo, instavel, ja_funcionaram, provavel_defeito, quedas_rapidas, reduzida_de_novo,
+};
+use usb_portas::portas::{self, Porta, atras_de, candidatas, juntar};
+use usb_portas::teste::{PRAZO, Resposta, Resultado as ResultadoDoTeste, Teste, responder};
 use windows::Win32::Foundation::*;
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use windows::Win32::Globalization::{
+    CompareStringEx, DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, GetUserDefaultUILanguage, NORM_IGNORECASE,
+    SORT_DIGITSASNUMBERS, TIME_NOSECONDS,
+};
 use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, GetSysColorBrush, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, VK_DELETE, VK_F2};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
+use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR, Result, w};
 
 const WM_LEITURA: u32 = WM_APP + 1; // a outra thread terminou uma leitura
 
@@ -28,6 +38,11 @@ const ID_AVISO: i32 = 101;
 const ID_LISTA: i32 = 102;
 const ID_CADASTRAR: i32 = 103;
 const ID_TESTAR: i32 = 104;
+const ID_EDITAR: i32 = 105;
+const ID_REMOVER: i32 = 106;
+const ID_APAGAR: i32 = 107;
+/// Sem botão: Enter ou duplo clique na lista.
+const ID_HISTORICO: i32 = 108;
 const FORMULARIO: u16 = 200;
 const ID_DETALHE: i32 = 201;
 const ID_ROTULO_NOME: i32 = 202;
@@ -35,9 +50,21 @@ const ID_NOME: i32 = 203;
 const ID_ROTULO_LOCAL: i32 = 204;
 const ID_LOCAL: i32 = 205;
 const ID_USB_C: i32 = 206;
+const ESCOLHA: u16 = 300;
+const ID_TEXTO: i32 = 301;
+const ID_ITENS: i32 = 302;
+
+// Em 64 bits, o DWLP_USER do diálogo fica depois de dois ponteiros.
+const DWLP_USER: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(2 * size_of::<isize>() as i32);
 
 /// Na ordem de `Textos::locais`. O índice também é o ID do grupo na lista.
 const LOCAIS: [Local; 4] = [Local::Frente, Local::Atras, Local::Lateral, Local::Outro];
+
+// Botões de `perguntar_qual`: o primeiro é a entrada nova, os seguintes são as candidatas.
+const ENTRADA_NOVA: i32 = 1000;
+
+/// Tempo para o que já estava em um hub externo aparecer depois de ele ser plugado.
+const ESPERA_DO_HUB: Duration = Duration::from_secs(10);
 
 /// Pedidos para a thread de leitura.
 enum Pedido {
@@ -58,18 +85,27 @@ struct App {
     resultados: Receiver<Resultado>,
     leitura: Option<Leitura>,
     erro_de_leitura: bool,
-    cadastro: Option<Cadastro>,
-    tela: Tela,
-}
-
-/// Cadastro guiado em andamento.
-#[derive(Default)]
-struct Cadastro {
+    /// Cadastro guiado em andamento.
+    cadastrando: bool,
     motor: Motor,
+    /// Última conexão vista em cada porta, para reconhecer o que veio junto com um hub.
+    conexoes: BTreeMap<String, SystemTime>,
     /// Portas que mudaram e ainda não foram mostradas à pessoa.
     fila: VecDeque<String>,
     /// Porta da pergunta aberta agora.
     atual: Option<String>,
+    /// "Agora não" fora do cadastro: não perguntar de novo até fechar o app.
+    ignoradas: Vec<String>,
+    /// Na ordem do arquivo.
+    historico: Vec<Registro>,
+    /// O arquivo do histórico não pôde ser lido ou gravado alguma vez.
+    erro_historico: bool,
+    /// Teste guiado, até a pessoa fechar o resultado.
+    teste: Option<Teste>,
+    /// Falha do teste, que espera a pessoa dizer qual era o dispositivo, e o que aconteceu depois
+    /// dela: o arquivo fica na ordem dos fatos.
+    espera: Option<Vec<Registro>>,
+    tela: Tela,
 }
 
 /// O que a janela mostra. Só o que mudou é redesenhado, para o leitor de tela não repetir tudo.
@@ -105,6 +141,8 @@ struct Textos {
     cadastrar: &'static str,
     concluir: &'static str,
     testar: &'static str,
+    editar: &'static str,
+    remover: &'static str,
     // Linha acima da lista.
     convite: &'static str,
     normal: &'static str,
@@ -137,6 +175,68 @@ struct Textos {
     usb_c: &'static str,
     salvar: &'static str,
     pular: &'static str,
+    // Porta sem cadastro, com a janela aberta.
+    sem_cadastro: &'static str,
+    sem_cadastro_texto: &'static str,
+    agora_nao: &'static str,
+    qual: &'static str,
+    qual_texto: &'static str,
+    entrada_nova: &'static str,
+    // Editar e remover.
+    editar_titulo: &'static str,
+    editar_texto: &'static str,
+    remover_titulo: &'static str,
+    remover_texto: &'static str,
+    erro_remover: &'static str,
+    // Histórico.
+    apagar: &'static str,
+    apagar_titulo: &'static str,
+    apagar_texto: &'static str,
+    erro_apagar: &'static str,
+    erro_historico: &'static str,
+    historico_de: &'static str,
+    quedas: &'static str,
+    funcionou: &'static str,
+    funcionou_reduzida: &'static str,
+    falhou: &'static str,
+    falhou_sem_nome: &'static str,
+    pode_ser: &'static str,
+    nao_reagiu: &'static str,
+    nao_reagiu_com: &'static str,
+    desconectou: &'static str,
+    queda: &'static str,
+    sem_identificacao: &'static str,
+    instavel: &'static str,
+    defeito: &'static str,
+    fechar: &'static str,
+    // Dispositivo 3.x em velocidade 2.0.
+    reduzida: &'static str,
+    replugar: &'static str,
+    trocar: &'static str,
+    sem_livre: &'static str,
+    // Teste.
+    nao_encontrada_texto: &'static str,
+    tirar: &'static str,
+    tirar_texto: &'static str,
+    tirar_fixo: &'static str,
+    plugar: &'static str,
+    plugar_texto: &'static str,
+    qual_dispositivo: &'static str,
+    qual_dispositivo_texto: &'static str,
+    algo_plugado: &'static str,
+    algo_plugado_texto: &'static str,
+    nao_pluguei: &'static str,
+    nao_testada: &'static str,
+    nao_testada_texto: &'static str,
+    nao_sei: &'static str,
+    outro: &'static str,
+    nao_reagiu_titulo: &'static str,
+    nao_reagiu_texto: &'static str,
+    impedida_texto: &'static str,
+    outra_entrada: &'static str,
+    outra_entrada_texto: &'static str,
+    porta_sem_cadastro: &'static str,
+    porta_sem_cadastro_texto: &'static str,
     // Mensagens.
     falta_nome: &'static str,
     ja_cadastrada: &'static str,
@@ -156,9 +256,12 @@ const PT: Textos = Textos {
     cadastrar: "&Cadastrar entradas",
     concluir: "&Concluir cadastro",
     testar: "&Testar entrada",
+    editar: "&Editar",
+    remover: "&Remover",
     convite: "Nenhuma entrada cadastrada ainda. Clique em \"Cadastrar entradas\" para dar um nome a cada entrada USB do \
         computador. Você só precisa de um pendrive.",
-    normal: "Aqui aparecem só as entradas que você cadastrou.",
+    normal: "Aqui aparecem só as entradas que você cadastrou. Para ver o histórico de uma delas, selecione e aperte Enter, ou \
+        clique duas vezes.",
     plugue: "Plugue um pendrive em uma entrada e espere o app encontrar. Repita em cada uma. No fim, clique em \
         \"Concluir cadastro\".",
     bloqueado: "O cadastro não pôde ser lido. Para não perder o que já existe, nada será gravado. Feche o app e tente de novo.",
@@ -199,6 +302,72 @@ const PT: Textos = Textos {
     usb_c: "É &USB-C (oval)",
     salvar: "&Salvar",
     pular: "&Pular",
+    sem_cadastro: "Esta entrada ainda não está cadastrada",
+    sem_cadastro_texto: "Dê um nome que ajude você a reconhecer a entrada depois. Se escolher Agora não, o app só volta a \
+        perguntar sobre ela quando for aberto de novo.",
+    agora_nao: "&Agora não",
+    qual: "É uma entrada nova ou uma já cadastrada?",
+    qual_texto: "Em alguns computadores, o Windows mostra a mesma entrada como duas: uma para USB 2.0 e outra para USB 3.x. \
+        Se você já deu nome à entrada em que plugou agora, escolha esse nome.",
+    entrada_nova: "É uma entrada &nova",
+    editar_titulo: "Editar entrada",
+    editar_texto: "Mude o que precisar e escolha Salvar.",
+    remover_titulo: "Remover {nome}?",
+    remover_texto: "Ela sai da lista. Se quiser, você pode cadastrar a entrada de novo depois.",
+    erro_remover: "Não foi possível remover a entrada",
+    apagar: "&Apagar histórico",
+    apagar_titulo: "Apagar o histórico de todas as entradas?",
+    apagar_texto: "Os testes, as falhas e as conexões guardados serão apagados, e não dá para desfazer. Os nomes das entradas \
+        continuam.",
+    erro_apagar: "Não foi possível apagar o histórico",
+    erro_historico: "Uma parte do histórico não pôde ser lida ou salva. Os últimos resultados podem se perder ao fechar o app.",
+    historico_de: "Histórico de {nome}",
+    quedas: "Quedas rápidas em 7 dias: {n}. Tirar o dispositivo devagar também pode causar uma queda rápida.",
+    funcionou: "Funcionou com {dispositivo}, {data}",
+    funcionou_reduzida: "Funcionou com {dispositivo}, em velocidade USB 2.0, {data}",
+    falhou: "Falhou com {dispositivo}, {data}",
+    falhou_sem_nome: "Algo falhou nesta entrada, {data}. O Windows não reconheceu o dispositivo",
+    pode_ser: "Pode ser a entrada, o cabo ou o dispositivo.",
+    nao_reagiu: "Não reagiu, {data}",
+    nao_reagiu_com: "Não reagiu com {dispositivo}, {data}",
+    desconectou: "Desconectou: {dispositivo}, {data}",
+    queda: "Queda rápida: {dispositivo} sumiu e voltou, {data}",
+    sem_identificacao: "dispositivo não identificado",
+    instavel: "Instável: falhou {n} vezes em 30 dias, mas também funcionou",
+    defeito: "Provável defeito nesta entrada",
+    fechar: "&Fechar",
+    reduzida: "Em {nome}, um dispositivo USB 3.x ligou em velocidade USB 2.0, que é mais lenta. ",
+    replugar: "Tire e plugue de novo, até o fim. Se for um HD ou pendrive, use \"Ejetar\" no Windows antes de tirar.",
+    trocar: "Para usar a velocidade toda, plugue em uma entrada 3.x livre: {livres}.",
+    sem_livre: "Nenhuma outra entrada 3.x cadastrada está livre agora.",
+    nao_encontrada_texto: "O Windows não mostra {nome} agora, então não dá para testar. Se ela fica em um hub, ligue o hub e tente \
+        de novo.",
+    tirar: "Tire o que está ligado em {nome}",
+    tirar_texto: "Se for um HD externo ou pendrive, use \"Ejetar\" no Windows antes de tirar, para não perder arquivos.\n\n\
+        O teste continua sozinho quando a entrada ficar vazia.",
+    tirar_fixo: "{fixo}. O que você tirar para de responder até ser plugado de novo. Se não quiser fazer isso agora, escolha \
+        Cancelar.",
+    plugar: "Plugue algo em {nome}",
+    plugar_texto: "Você tem 15 segundos. Use de preferência um dispositivo que já funcionou em outra entrada.",
+    qual_dispositivo: "Qual dispositivo você plugou?",
+    qual_dispositivo_texto: "O Windows não disse qual dispositivo você plugou em {nome}. Escolha na lista. Se não tiver certeza, \
+        deixe em \"Não sei\".\n\nIsso ajuda a descobrir se o problema é da entrada ou do dispositivo.",
+    algo_plugado: "Você plugou alguma coisa?",
+    algo_plugado_texto: "Nada apareceu em {nome} em 15 segundos. Se você plugou um dispositivo, escolha qual foi. Se ele não está \
+        na lista, escolha \"Outro\" ou \"Não sei\".",
+    nao_pluguei: "Não pluguei nada",
+    nao_testada: "{nome} não foi testada",
+    nao_testada_texto: "O teste não foi gravado no histórico. Para tentar de novo, escolha \"Testar entrada\".",
+    nao_sei: "Não sei",
+    outro: "Outro",
+    nao_reagiu_titulo: "Não reagiu",
+    nao_reagiu_texto: "Alguns aparelhos só usam a energia e nunca aparecem aqui, como certas caixas de som.",
+    impedida_texto: "O Windows viu o dispositivo, mas não conseguiu ligá-lo. Esse aviso não indica defeito na entrada.",
+    outra_entrada: "Você plugou em outra entrada",
+    outra_entrada_texto: "Foi em {outra}. {nome} ainda não foi testada: escolha \"Testar entrada\" para tentar de novo.",
+    porta_sem_cadastro: "Você plugou em uma porta sem cadastro",
+    porta_sem_cadastro_texto: "Nada foi gravado no histórico de {nome}.\n\nEm seguida, o app vai perguntar sobre essa porta. Se \
+        você plugou mesmo em {nome} e ela aparecer entre as opções, escolha esse nome e teste de novo.",
     falta_nome: "Digite um nome para a entrada.",
     ja_cadastrada: "Esta entrada já está cadastrada",
     ja_cadastrada_texto: "Ela se chama {nome}. Plugue o pendrive em outra entrada para continuar.",
@@ -217,8 +386,10 @@ const EN: Textos = Textos {
     cadastrar: "&Add ports",
     concluir: "&Finish adding",
     testar: "&Test port",
+    editar: "&Edit",
+    remover: "&Remove",
     convite: "No ports added yet. Click \"Add ports\" to name each USB port on your computer. All you need is a flash drive.",
-    normal: "Only the ports you added are shown here.",
+    normal: "Only the ports you added are shown here. To see a port's history, select it and press Enter, or double-click it.",
     plugue: "Plug a flash drive into a port and wait for the app to find it. Repeat for each port. When you're done, click \
         \"Finish adding\".",
     bloqueado: "Your saved ports couldn't be read. To protect them, nothing will be saved. Close the app and try again.",
@@ -259,6 +430,71 @@ const EN: Textos = Textos {
     usb_c: "It's &USB-C (oval)",
     salvar: "&Save",
     pular: "S&kip",
+    sem_cadastro: "This port hasn't been added yet",
+    sem_cadastro_texto: "Choose a name that will help you recognize the port later. If you choose Not now, the app won't ask \
+        about it again until the next time you open it.",
+    agora_nao: "N&ot now",
+    qual: "Is this a new port or one you already added?",
+    qual_texto: "On some computers, Windows shows the same port as two: one for USB 2.0 and one for USB 3.x. If you already \
+        named the port you just used, choose that name.",
+    entrada_nova: "It's a &new port",
+    editar_titulo: "Edit port",
+    editar_texto: "Change what you need, then choose Save.",
+    remover_titulo: "Remove {nome}?",
+    remover_texto: "It will be removed from the list. You can add the port again later if you want.",
+    erro_remover: "Couldn't remove the port",
+    apagar: "&Clear history",
+    apagar_titulo: "Clear the history of all ports?",
+    apagar_texto: "All saved tests, failures and connections will be deleted. This can't be undone. Your port names will stay.",
+    erro_apagar: "Couldn't clear the history",
+    erro_historico: "Some of the history couldn't be read or saved. Recent results may be lost when you close the app.",
+    historico_de: "History of {nome}",
+    quedas: "Quick drops in 7 days: {n}. Unplugging a device slowly can also cause a quick drop.",
+    funcionou: "Worked with {dispositivo}, {data}",
+    funcionou_reduzida: "Worked with {dispositivo}, at USB 2.0 speed, {data}",
+    falhou: "Failed with {dispositivo}, {data}",
+    falhou_sem_nome: "Something failed in this port, {data}. Windows didn't recognize the device",
+    pode_ser: "It could be the port, the cable or the device.",
+    nao_reagiu: "No response, {data}",
+    nao_reagiu_com: "No response with {dispositivo}, {data}",
+    desconectou: "Disconnected: {dispositivo}, {data}",
+    queda: "Quick drop: {dispositivo} disappeared and came back, {data}",
+    sem_identificacao: "unidentified device",
+    instavel: "Unstable: failed {n} times in 30 days, but also worked",
+    defeito: "This port is probably faulty",
+    fechar: "&Close",
+    reduzida: "In {nome}, a USB 3.x device connected at USB 2.0 speed, which is slower. ",
+    replugar: "Unplug it and plug it in again, all the way. If it's an external drive or flash drive, use \"Eject\" in Windows first.",
+    trocar: "For full speed, use a free 3.x port: {livres}.",
+    sem_livre: "No other 3.x port you added is free right now.",
+    nao_encontrada_texto: "Windows isn't showing {nome} right now, so it can't be tested. If it's on a hub, connect the hub and try \
+        again.",
+    tirar: "Unplug what's in {nome}",
+    tirar_texto: "If it's an external drive or flash drive, use \"Eject\" in Windows before unplugging it, so you don't lose \
+        files.\n\nThe test continues on its own once the port is empty.",
+    tirar_fixo: "{fixo}. Whatever you unplug stops responding until you plug it in again. If you don't want to do this now, choose \
+        Cancel.",
+    plugar: "Plug something into {nome}",
+    plugar_texto: "You have 15 seconds. If you can, use a device that already worked in another port.",
+    qual_dispositivo: "Which device did you plug in?",
+    qual_dispositivo_texto: "Windows didn't say which device you plugged into {nome}. Choose it from the list. If you aren't sure, \
+        leave \"I don't know\" selected.\n\nThis helps find out whether the problem is the port or the device.",
+    algo_plugado: "Did you plug anything in?",
+    algo_plugado_texto: "Nothing showed up in {nome} within 15 seconds. If you plugged in a device, choose which one. If it isn't \
+        in the list, choose \"Other\" or \"I don't know\".",
+    nao_pluguei: "I didn't plug anything in",
+    nao_testada: "{nome} wasn't tested",
+    nao_testada_texto: "This test wasn't saved to the history. To try again, choose \"Test port\".",
+    nao_sei: "I don't know",
+    outro: "Other",
+    nao_reagiu_titulo: "No response",
+    nao_reagiu_texto: "Some devices only use power and never show up here, such as certain speakers.",
+    impedida_texto: "Windows saw the device but couldn't turn it on. This message doesn't mean the port is faulty.",
+    outra_entrada: "You used a different port",
+    outra_entrada_texto: "It was {outra}. {nome} hasn't been tested yet: choose \"Test port\" to try again.",
+    porta_sem_cadastro: "You used a port that hasn't been added",
+    porta_sem_cadastro_texto: "Nothing was saved to the history of {nome}.\n\nNext, the app will ask about that port. If you really \
+        used {nome} and it's one of the options, choose that name and test again.",
     falta_nome: "Type a name for the port.",
     ja_cadastrada: "This port was already added",
     ja_cadastrada_texto: "It's called {nome}. Plug the flash drive into another port to continue.",
@@ -329,6 +565,7 @@ unsafe fn rodar() -> Result<()> {
             Err(erro) => (vec![], false, Some(erro)),
         };
         let vazio = entradas.is_empty();
+        let historico = ler_historico(&pasta);
         APP.set(Some(App {
             pasta,
             entradas,
@@ -337,7 +574,16 @@ unsafe fn rodar() -> Result<()> {
             resultados,
             leitura: None,
             erro_de_leitura: false,
-            cadastro: None,
+            cadastrando: false,
+            motor: Motor::default(),
+            conexoes: BTreeMap::new(),
+            fila: VecDeque::new(),
+            atual: None,
+            ignoradas: vec![],
+            erro_historico: historico.is_err(),
+            historico: historico.unwrap_or_default(),
+            teste: None,
+            espera: None,
             tela: Tela::default(),
         }));
         atualizar(hwnd);
@@ -402,10 +648,16 @@ unsafe extern "system" fn proc_classe(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     unsafe {
         match msg {
-            WM_SIZE => arrumar(hwnd),
+            WM_SIZE => {
+                arrumar(hwnd);
+                // Restaurada: pode haver pergunta esperando.
+                _ = PostMessageW(Some(hwnd), WM_LEITURA, WPARAM(0), LPARAM(0));
+            }
+            // Um diálogo fechou: pode haver pergunta esperando.
+            WM_ENABLE if wparam.0 != 0 => _ = PostMessageW(Some(hwnd), WM_LEITURA, WPARAM(0), LPARAM(0)),
             WM_GETMINMAXINFO => {
                 let dpi = GetDpiForWindow(hwnd) as i32;
-                (*(lparam.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 480 * dpi / 96, y: 320 * dpi / 96 };
+                (*(lparam.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 690 * dpi / 96, y: 320 * dpi / 96 };
             }
             WM_DEVICECHANGE => {
                 com_app(|app| app.pedidos.send(Pedido::Mudou));
@@ -413,11 +665,43 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             }
             WM_LEITURA => chegou_leitura(hwnd),
             WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == ID_CADASTRAR => {
-                if com_app(|app| app.cadastro.is_some()) == Some(true) {
+                if com_app(|app| app.cadastrando) == Some(true) {
                     concluir_cadastro(hwnd);
                 } else {
                     iniciar_cadastro(hwnd);
                 }
+            }
+            WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == ID_TESTAR => testar(hwnd),
+            WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == ID_APAGAR => apagar(hwnd),
+            WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == ID_HISTORICO => abrir_historico(hwnd),
+            // Enter fora de um botão chega como IDOK.
+            WM_COMMAND
+                if (wparam.0 & 0xFFFF) as i32 == IDOK.0
+                    && GetDlgItem(Some(hwnd), ID_LISTA).is_ok_and(|lista| GetFocus() == lista) =>
+            {
+                abrir_historico(hwnd)
+            }
+            WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == ID_EDITAR => editar(hwnd),
+            WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == ID_REMOVER => remover(hwnd),
+            WM_NOTIFY if (*(lparam.0 as *const NMHDR)).idFrom == ID_LISTA as usize => {
+                match (*(lparam.0 as *const NMHDR)).code {
+                    LVN_ITEMCHANGED => ligar_botoes(hwnd),
+                    // Duplo clique.
+                    LVN_ITEMACTIVATE => {
+                        _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(ID_HISTORICO as usize), LPARAM(0));
+                    }
+                    LVN_KEYDOWN => {
+                        let tecla = (*(lparam.0 as *const NMLVKEYDOWN)).wVKey;
+                        let botao = match tecla {
+                            t if t == VK_F2.0 => ID_EDITAR,
+                            t if t == VK_DELETE.0 => ID_REMOVER,
+                            _ => return 0,
+                        };
+                        _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(botao as usize), LPARAM(0));
+                    }
+                    _ => {}
+                }
+                return 0;
             }
             WM_CLOSE => _ = DestroyWindow(hwnd),
             WM_DESTROY => PostQuitMessage(0),
@@ -432,7 +716,11 @@ unsafe fn montar(hwnd: HWND) {
     unsafe {
         let t = textos();
         _ = SetWindowTextW(hwnd, &HSTRING::from(t.titulo));
-        _ = SetDlgItemTextW(hwnd, ID_TESTAR, &HSTRING::from(t.testar));
+        let botoes =
+            [(ID_TESTAR, t.testar), (ID_EDITAR, t.editar), (ID_REMOVER, t.remover), (ID_APAGAR, t.apagar)];
+        for (id, texto) in botoes {
+            _ = SetDlgItemTextW(hwnd, id, &HSTRING::from(texto));
+        }
         for (tipo, cx, cy) in [(ICON_SMALL, SM_CXSMICON, SM_CYSMICON), (ICON_BIG, SM_CXICON, SM_CYICON)] {
             let instancia = GetModuleHandleW(None).map(Into::into).ok();
             let (cx, cy) = (GetSystemMetrics(cx), GetSystemMetrics(cy));
@@ -487,9 +775,12 @@ unsafe fn arrumar(hwnd: HWND) {
         mover(ID_LISTA, margem, topo, largura, (base - margem - topo).max(0));
         mover(ID_CADASTRAR, margem, base, px(160), botao);
         mover(ID_TESTAR, margem + px(168), base, px(130), botao);
+        mover(ID_EDITAR, margem + px(306), base, px(90), botao);
+        mover(ID_REMOVER, margem + px(404), base, px(90), botao);
+        mover(ID_APAGAR, margem + px(502), base, px(140), botao);
         // Espaço para a barra de rolagem vertical.
         let util = largura - GetSystemMetrics(SM_CXVSCROLL) - px(6);
-        for (i, parte) in [32, 14, 30, 24].into_iter().enumerate() {
+        for (i, parte) in [22, 13, 25, 40].into_iter().enumerate() {
             lista(hwnd, LVM_SETCOLUMNWIDTH, i, (util * parte / 100) as isize);
         }
     }
@@ -500,15 +791,42 @@ unsafe fn chegou_leitura(hwnd: HWND) {
         while let Ok((horario, resultado)) = app.resultados.try_recv() {
             app.erro_de_leitura = resultado.is_err();
             let Ok(leitura) = resultado else { continue };
-            if let Some(cadastro) = &mut app.cadastro {
-                for evento in cadastro.motor.comparar(horario, &leitura.portas, &app.entradas) {
-                    // Uma falha também mostra qual é a entrada.
-                    if matches!(evento.tipo, Tipo::Conectou { .. } | Tipo::Falhou { .. })
-                        && cadastro.atual.as_ref() != Some(&evento.porta)
-                        && !cadastro.fila.contains(&evento.porta)
-                    {
-                        cadastro.fila.push_back(evento.porta);
-                    }
+            let mut eventos = app.motor.comparar(horario, &leitura.portas, &app.entradas);
+            for evento in &eventos {
+                if matches!(evento.tipo, Tipo::Conectou { .. }) {
+                    app.conexoes.insert(evento.porta.clone(), horario);
+                }
+            }
+            let mut falha = None;
+            if let Some(teste) = &mut app.teste
+                && teste.resultado.is_none()
+                && let Some(entrada) = app.entradas.iter().find(|e| e.id == teste.entrada)
+            {
+                let status = da_entrada(entrada, Some(&leitura)).status();
+                eventos = teste.acompanhar(horario, status, eventos, &app.entradas);
+                falha = teste.pendente();
+            }
+            for evento in &eventos {
+                if let Some(entrada) = app.entradas.iter().find(|e| e.portas.contains(&evento.porta)).map(|e| e.id) {
+                    let (tipo, dispositivo) = (evento.tipo, evento.dispositivo.clone());
+                    registrar(app, Registro { horario, entrada, tipo, dispositivo, origem: Origem::Lido });
+                }
+            }
+            if let Some(falha) = falha {
+                app.espera = Some(vec![falha]);
+            }
+            for evento in eventos {
+                let veio_com_hub = app.conexoes.iter().any(|(porta, quando)| {
+                    atras_de(&evento.porta, porta) && horario.duration_since(*quando).is_ok_and(|t| t <= ESPERA_DO_HUB)
+                });
+                // Uma falha também mostra qual é a entrada.
+                if matches!(evento.tipo, Tipo::Conectou { .. } | Tipo::Falhou { .. })
+                    && !app.bloqueado
+                    && !veio_com_hub
+                    && app.atual.as_ref() != Some(&evento.porta)
+                    && !app.fila.contains(&evento.porta)
+                {
+                    app.fila.push_back(evento.porta);
                 }
             }
             app.leitura = Some(leitura);
@@ -518,22 +836,32 @@ unsafe fn chegou_leitura(hwnd: HWND) {
 
     // As leituras continuam chegando com a pergunta aberta: só uma por vez.
     let proxima = || {
+        let minimizada = unsafe { IsIconic(hwnd) }.as_bool();
         com_app(|app| {
-            let cadastro = app.cadastro.as_mut().filter(|c| c.atual.is_none())?;
-            cadastro.atual = cadastro.fila.pop_front();
-            cadastro.atual.clone()
+            if app.atual.is_some() || app.teste.is_some() || minimizada && !app.cadastrando {
+                return None;
+            }
+            if !app.cadastrando {
+                let App { fila, ignoradas, entradas, .. } = app;
+                fila.retain(|f| !ignoradas.contains(f) && !entradas.iter().any(|e| e.portas.contains(f)));
+            }
+            app.atual = app.fila.pop_front();
+            app.atual.clone()
         })
         .flatten()
     };
-    while let Some(porta) = proxima() {
+    // Com qualquer diálogo aberto, a janela fica desligada. O WM_ENABLE retoma a fila.
+    while unsafe { IsWindowEnabled(hwnd) }.as_bool()
+        && let Some(porta) = proxima()
+    {
         unsafe { cadastrar_porta(hwnd, &porta, None) };
         com_app(|app| {
-            let (Some(cadastro), Some(leitura)) = (&mut app.cadastro, &app.leitura) else { return };
-            cadastro.atual = None;
+            app.atual = None;
+            let Some(leitura) = &app.leitura else { return };
             // A outra metade da mesma entrada pode ter entrado na fila: já foi respondida.
             for fisica in juntar(&leitura.portas) {
                 if fisica.portas.iter().any(|p| p.local == porta) {
-                    cadastro.fila.retain(|f| !fisica.portas.iter().any(|p| p.local == *f));
+                    app.fila.retain(|f| !fisica.portas.iter().any(|p| p.local == *f));
                 }
             }
         });
@@ -549,7 +877,9 @@ unsafe fn iniciar_cadastro(hwnd: HWND) {
     com_app(|app| {
         // O ponto de partida é uma leitura feita depois de a pessoa desconectar tudo.
         while app.resultados.try_recv().is_ok() {}
-        app.cadastro = Some(Cadastro::default());
+        app.motor = Motor::default();
+        app.fila.clear();
+        app.cadastrando = true;
         app.pedidos.send(Pedido::Continuo(true))
     });
     unsafe { atualizar(hwnd) };
@@ -557,7 +887,8 @@ unsafe fn iniciar_cadastro(hwnd: HWND) {
 
 unsafe fn concluir_cadastro(hwnd: HWND) {
     let fixas = com_app(|app| {
-        app.cadastro = None;
+        app.cadastrando = false;
+        app.fila.clear();
         _ = app.pedidos.send(Pedido::Continuo(false));
         let Some(leitura) = &app.leitura else { return vec![] };
         // Teclado e mouse ficaram plugados: oferece a entrada deles, sem desconectar nada.
@@ -565,12 +896,7 @@ unsafe fn concluir_cadastro(hwnd: HWND) {
             .iter()
             .filter(|e| dona(&app.entradas, e).is_none())
             .filter_map(|e| {
-                let fixo = match (e.portas.iter().any(|p| p.teclado), e.portas.iter().any(|p| p.mouse)) {
-                    (true, true) => 2,
-                    (false, true) => 1,
-                    (true, false) => 0,
-                    (false, false) => return None,
-                };
+                let fixo = teclado_ou_mouse(e.portas.iter().copied())?;
                 Some((e.id().to_string(), fixo))
             })
             .collect()
@@ -581,42 +907,87 @@ unsafe fn concluir_cadastro(hwnd: HWND) {
     }
 }
 
+/// Índice em `Textos::fixo`.
+fn teclado_ou_mouse<'a>(portas: impl Iterator<Item = &'a Porta>) -> Option<usize> {
+    match portas.fold((false, false), |(teclado, mouse), p| (teclado || p.teclado, mouse || p.mouse)) {
+        (true, true) => Some(2),
+        (false, true) => Some(1),
+        (true, false) => Some(0),
+        (false, false) => None,
+    }
+}
+
+/// As portas lidas de uma entrada cadastrada.
+fn da_entrada<'a>(e: &Entrada, leitura: Option<&'a Leitura>) -> portas::Entrada<'a> {
+    let portas = leitura.into_iter().flat_map(|l| &l.portas).filter(|p| e.portas.contains(&p.local)).collect();
+    portas::Entrada { portas }
+}
+
 /// A entrada cadastrada que já tem alguma destas portas.
 fn dona<'a>(entradas: &'a [Entrada], fisica: &portas::Entrada) -> Option<&'a Entrada> {
     entradas.iter().find(|e| fisica.portas.iter().any(|p| e.portas.contains(&p.local)))
 }
 
-/// Pede nome, local e USB-C da entrada desta porta e salva. `fixo` é o índice em `Textos::fixo`.
+/// Nome e local, como a pessoa cadastrou.
+fn nome_e_local(e: &Entrada) -> String {
+    format!("\"{}\" ({})", e.nome, textos().locais[e.local as usize])
+}
+
+/// Grava a lista mudada. Se falhar, avisa, mantém a lista como estava e devolve falso.
+unsafe fn gravar(hwnd: HWND, titulo_do_erro: &str, mudar: impl FnOnce(&mut Vec<Entrada>)) -> bool {
+    let gravou = com_app(|app| {
+        let mut entradas = app.entradas.clone();
+        mudar(&mut entradas);
+        gravar_entradas(&app.pasta, &entradas).map(|_| app.entradas = entradas)
+    });
+    unsafe {
+        if let Some(Err(erro)) = gravou {
+            perguntar(hwnd, TD_ERROR_ICON, titulo_do_erro, &erro.to_string(), &[]);
+            return false;
+        }
+        atualizar(hwnd);
+    }
+    true
+}
+
+/// Junta a porta a uma entrada cadastrada ou pede nome, local e USB-C de uma nova.
+/// `fixo` é o índice em `Textos::fixo`.
 unsafe fn cadastrar_porta(hwnd: HWND, porta: &str, fixo: Option<usize>) {
     enum Achada {
         JaCadastrada(String),
-        Nova(Formulario, Vec<String>),
+        /// Formulário, portas, detalhes e candidatas para juntar (id, nome e local).
+        Nova(Formulario, Vec<String>, String, Vec<(u64, String)>),
     }
     let t = textos();
     let achada = com_app(|app| {
         // `None` se a porta sumiu, por exemplo com o hub dela.
-        let fisicas = juntar(&app.leitura.as_ref()?.portas);
+        let portas = &app.leitura.as_ref()?.portas;
+        let fisicas = juntar(portas);
         let fisica = fisicas.iter().find(|e| e.portas.iter().any(|p| p.local == porta))?;
         if let Some(e) = dona(&app.entradas, fisica) {
-            return Some(Achada::JaCadastrada(format!("\"{}\" ({})", e.nome, t.locais[e.local as usize])));
+            // Fora do cadastro, plugar algo em uma entrada conhecida não pede aviso.
+            return app.cadastrando.then(|| Achada::JaCadastrada(nome_e_local(e)));
         }
-        let mut detalhe = match fixo {
-            Some(_) => t.fixo_texto,
-            None => t.achei_texto,
-        }
-        .to_string();
-        detalhe += &format!("\n\n{}{}", t.tipo, texto_tipo(fisica.versao(), false));
+        let (titulo, texto, cancelar) = match fixo {
+            Some(i) => (t.fixo[i], t.fixo_texto, t.pular),
+            None if app.cadastrando => (t.achei, t.achei_texto, t.pular),
+            None => (t.sem_cadastro, t.sem_cadastro_texto, t.agora_nao),
+        };
+        let mut leitura = format!("{}{}", t.tipo, texto_tipo(fisica.versao(), false));
         if let Some(nome) = fisica.portas.iter().find_map(|p| p.dispositivo.as_ref()) {
-            detalhe += &format!("\n{}{nome}", t.dispositivo);
+            leitura += &format!("\n{}{nome}", t.dispositivo);
         }
         let formulario = Formulario {
-            titulo: fixo.map_or(t.achei, |i| t.fixo[i]),
-            detalhe,
+            titulo,
+            detalhe: format!("{texto}\n\n{leitura}"),
             nome: String::new(),
             local: 0,
             usb_c: fisica.usb_c(),
+            cancelar,
         };
-        Some(Achada::Nova(formulario, fisica.portas.iter().map(|p| p.local.clone()).collect()))
+        let locais = fisica.portas.iter().map(|p| p.local.clone()).collect();
+        let outras = candidatas(fisica, &app.entradas, portas).iter().map(|e| (e.id, nome_e_local(e))).collect();
+        Some(Achada::Nova(formulario, locais, leitura, outras))
     });
     match achada.flatten() {
         None => {}
@@ -624,28 +995,513 @@ unsafe fn cadastrar_porta(hwnd: HWND, porta: &str, fixo: Option<usize>) {
             let texto = t.ja_cadastrada_texto.replace("{nome}", &nome);
             unsafe { perguntar(hwnd, TD_INFORMATION_ICON, t.ja_cadastrada, &texto, &[]) };
         }
-        Some(Achada::Nova(mut formulario, portas)) => {
-            // Se a gravação falhar, o formulário volta com o que a pessoa digitou.
-            while unsafe { formulario.abrir(hwnd) } {
-                let gravou = com_app(|app| {
-                    let mut entradas = app.entradas.clone();
-                    entradas.push(Entrada {
-                        id: novo_id(SystemTime::now(), &entradas),
-                        nome: formulario.nome.clone(),
-                        local: LOCAIS[formulario.local],
-                        usb_c: formulario.usb_c,
-                        portas: portas.clone(),
-                    });
-                    gravar_entradas(&app.pasta, &entradas).map(|_| app.entradas = entradas)
-                });
-                match gravou {
-                    Some(Err(erro)) => unsafe {
-                        perguntar(hwnd, TD_ERROR_ICON, t.erro_gravar, &erro.to_string(), &[]);
-                    },
-                    _ => break,
+        Some(Achada::Nova(mut formulario, portas, leitura, outras)) => {
+            let mut nova = outras.is_empty();
+            // Se a gravação falhar, a pergunta volta, com o que a pessoa digitou.
+            loop {
+                if !nova {
+                    let texto = match fixo {
+                        Some(i) => format!("{}. {}\n\n{leitura}", t.fixo[i], t.qual_texto),
+                        None => format!("{}\n\n{leitura}", t.qual_texto),
+                    };
+                    match unsafe { perguntar_qual(hwnd, &texto, &outras, formulario.cancelar) } {
+                        None => break,
+                        Some(ENTRADA_NOVA) => nova = true,
+                        Some(botao) => {
+                            let id = outras[(botao - ENTRADA_NOVA - 1) as usize].0;
+                            let juntou = unsafe {
+                                gravar(hwnd, t.erro_gravar, |entradas| {
+                                    if let Some(e) = entradas.iter_mut().find(|e| e.id == id) {
+                                        e.portas.extend(portas.iter().cloned());
+                                    }
+                                })
+                            };
+                            if juntou {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if !unsafe { formulario.abrir(hwnd) } {
+                    break;
+                }
+                let gravou = unsafe {
+                    gravar(hwnd, t.erro_gravar, |entradas| {
+                        entradas.push(Entrada {
+                            id: novo_id(SystemTime::now(), entradas),
+                            nome: formulario.nome.clone(),
+                            local: LOCAIS[formulario.local],
+                            usb_c: formulario.usb_c,
+                            portas: portas.clone(),
+                        })
+                    })
+                };
+                if gravou {
+                    return;
                 }
             }
+            // A pessoa pulou.
+            com_app(|app| {
+                if !app.cadastrando {
+                    app.ignoradas.extend(portas);
+                }
+            });
+        }
+    }
+}
+
+/// Entrada nova ou uma das candidatas? Devolve o botão, ou `None` se a pessoa pulou.
+// ponytail: um botão por candidata; com mais de umas 12 o diálogo não cabe em tela pequena.
+unsafe fn perguntar_qual(hwnd: HWND, texto: &str, outras: &[(u64, String)], pular: &str) -> Option<i32> {
+    let t = textos();
+    // "&" em um botão sublinha a letra seguinte.
+    let nomes: Vec<String> = outras.iter().map(|(_, nome)| nome.replace('&', "&&")).collect();
+    let mut botoes = vec![(MESSAGEBOX_RESULT(ENTRADA_NOVA), t.entrada_nova)];
+    botoes.extend((ENTRADA_NOVA + 1..).map(MESSAGEBOX_RESULT).zip(nomes.iter().map(String::as_str)));
+    botoes.push((IDCANCEL, pular));
+    let escolha = unsafe {
+        // Plugar o pendrive pode ter aberto o Explorer por cima.
+        _ = SetForegroundWindow(hwnd);
+        perguntar_com(hwnd, TD_INFORMATION_ICON, t.qual, texto, &botoes, ENTRADA_NOVA, TDF_USE_COMMAND_LINKS)
+    };
+    (escolha != IDCANCEL).then_some(escolha.0)
+}
+
+/// `None` também durante o cadastro, quando não dá para editar nem remover.
+unsafe fn selecionada(hwnd: HWND) -> Option<Entrada> {
+    let linha = usize::try_from(unsafe { linha_selecionada(hwnd) }).ok()?;
+    com_app(|app| {
+        let id = app.tela.linhas.get(linha).filter(|_| !app.cadastrando)?.id;
+        app.entradas.iter().find(|e| e.id == id).cloned()
+    })
+    .flatten()
+}
+
+/// -1 se não há seleção.
+unsafe fn linha_selecionada(hwnd: HWND) -> isize {
+    unsafe { lista(hwnd, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) }.0
+}
+
+unsafe fn ligar_botoes(hwnd: HWND) {
+    unsafe {
+        let ligar = selecionada(hwnd).is_some();
+        let tem_historico = com_app(|app| {
+            !app.cadastrando && !app.bloqueado && (!app.historico.is_empty() || app.erro_historico)
+        });
+        let botoes =
+            [(ID_TESTAR, ligar), (ID_EDITAR, ligar), (ID_REMOVER, ligar), (ID_APAGAR, tem_historico == Some(true))];
+        for (id, ligar) in botoes {
+            let Ok(botao) = GetDlgItem(Some(hwnd), id) else { continue };
+            // Um botão desligado com o foco deixaria o teclado sem resposta.
+            if !ligar
+                && GetFocus() == botao
+                && let Ok(controle) = GetDlgItem(Some(hwnd), ID_LISTA)
+            {
+                SendMessageW(hwnd, WM_NEXTDLGCTL, Some(WPARAM(controle.0 as usize)), Some(LPARAM(1)));
+            }
+            _ = EnableWindow(botao, ligar);
+        }
+    }
+}
+
+unsafe fn editar(hwnd: HWND) {
+    let t = textos();
+    unsafe {
+        let Some(entrada) = selecionada(hwnd) else { return };
+        let mut formulario = Formulario {
+            titulo: t.editar_titulo,
+            detalhe: t.editar_texto.to_string(),
+            nome: entrada.nome,
+            local: entrada.local as usize,
+            usb_c: entrada.usb_c,
+            cancelar: t.cancelar,
+        };
+        // Se a gravação falhar, o formulário volta com o que a pessoa digitou.
+        while formulario.abrir(hwnd) {
+            let gravou = gravar(hwnd, t.erro_gravar, |entradas| {
+                if let Some(e) = entradas.iter_mut().find(|e| e.id == entrada.id) {
+                    e.nome = formulario.nome.clone();
+                    e.local = LOCAIS[formulario.local];
+                    e.usb_c = formulario.usb_c;
+                }
+            });
+            if gravou {
+                break;
+            }
+        }
+    }
+}
+
+/// O histórico da entrada continua no arquivo.
+unsafe fn remover(hwnd: HWND) {
+    let t = textos();
+    unsafe {
+        let Some(entrada) = selecionada(hwnd) else { return };
+        let titulo = t.remover_titulo.replace("{nome}", &nome_e_local(&entrada));
+        let botoes = [(IDOK, t.remover), (IDCANCEL, t.cancelar)];
+        let sem_opcoes = TASKDIALOG_FLAGS::default();
+        if perguntar_com(hwnd, TD_WARNING_ICON, &titulo, t.remover_texto, &botoes, IDCANCEL.0, sem_opcoes) == IDOK {
+            gravar(hwnd, t.erro_remover, |entradas| entradas.retain(|e| e.id != entrada.id));
+        }
+    }
+}
+
+/// Grava no histórico, ou guarda para depois da resposta do teste. O que não pôde ser gravado
+/// ainda vale até fechar o app.
+fn registrar(app: &mut App, registro: Registro) {
+    if let Some(espera) = &mut app.espera {
+        espera.push(registro);
+        return;
+    }
+    app.erro_historico |= acrescentar_historico(&app.pasta, &registro).is_err();
+    app.historico.push(registro);
+}
+
+unsafe fn apagar(hwnd: HWND) {
+    let t = textos();
+    let botoes = [(IDOK, t.apagar), (IDCANCEL, t.cancelar)];
+    let sem_opcoes = TASKDIALOG_FLAGS::default();
+    unsafe {
+        if perguntar_com(hwnd, TD_WARNING_ICON, t.apagar_titulo, t.apagar_texto, &botoes, IDCANCEL.0, sem_opcoes) != IDOK {
+            return;
+        }
+        let apagou = com_app(|app| {
+            apagar_historico(&app.pasta).map(|_| {
+                app.historico.clear();
+                app.erro_historico = false;
+            })
+        });
+        if let Some(Err(erro)) = apagou {
+            perguntar(hwnd, TD_ERROR_ICON, t.erro_apagar, &erro.to_string(), &[]);
+        }
+        atualizar(hwnd);
+    }
+}
+
+unsafe fn abrir_historico(hwnd: HWND) {
+    let t = textos();
+    let Some(entrada) = (unsafe { selecionada(hwnd) }) else { return };
+    let escolha = com_app(|app| {
+        let quedas = quedas_rapidas(entrada.id, &app.historico, SystemTime::now());
+        let ultimas = app.historico.iter().rev().filter(|r| r.entrada == entrada.id).take(20);
+        let mut itens: Vec<String> = ultimas.map(|r| texto_registro(app, r)).collect();
+        if itens.is_empty() {
+            itens.push(t.sem_teste.to_string());
+        }
+        let mut partes: Vec<String> = veredito(app, entrada.id).into_iter().collect();
+        partes.push(t.quedas.replace("{n}", &quedas.to_string()));
+        let titulo = t.historico_de.replace("{nome}", &nome_e_local(&entrada));
+        Escolha { titulo, texto: partes.join("\n\n"), itens, escolhido: 0, botao: t.fechar }
+    });
+    if let Some(mut escolha) = escolha {
+        unsafe { escolha.abrir(hwnd) };
+    }
+}
+
+unsafe fn testar(hwnd: HWND) {
+    let t = textos();
+    let Some(entrada) = (unsafe { selecionada(hwnd) }) else { return };
+    let nome = nome_e_local(&entrada);
+    let comecou = com_app(|app| {
+        let achada = da_entrada(&entrada, app.leitura.as_ref()).status().is_some();
+        if achada {
+            app.teste = Some(Teste::novo(entrada.id));
+            _ = app.pedidos.send(Pedido::Continuo(true));
+        }
+        achada
+    });
+    unsafe {
+        if comecou != Some(true) {
+            let texto = t.nao_encontrada_texto.replace("{nome}", &nome);
+            perguntar(hwnd, TD_INFORMATION_ICON, t.nao_encontrada, &texto, &[]);
+            return;
+        }
+        esperar_teste(hwnd);
+        let resultado = com_app(|app| {
+            _ = app.pedidos.send(Pedido::Continuo(false));
+            let teste = app.teste.as_mut()?;
+            teste.cancelar();
+            teste.resultado.clone()
+        });
+        if let Some(resultado) = resultado.flatten() {
+            mostrar_resultado(hwnd, &entrada, resultado);
+        }
+        com_app(|app| app.teste = None);
+        // Uma porta sem cadastro pode estar esperando a pergunta.
+        _ = PostMessageW(Some(hwnd), WM_LEITURA, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Título, texto e quanto do prazo passou, de 0 a 100. `None` se o teste acabou.
+fn andamento(app: &mut App) -> Option<(String, String, usize)> {
+    let t = textos();
+    let teste = app.teste.as_ref().filter(|teste| teste.resultado.is_none())?;
+    let entrada = app.entradas.iter().find(|e| e.id == teste.entrada)?;
+    let nome = nome_e_local(entrada);
+    let (titulo, mut texto, passou) = match teste.desde {
+        Some(desde) => {
+            let passou = SystemTime::now().duration_since(desde).unwrap_or_default();
+            let parte = (passou.as_millis() * 100 / PRAZO.as_millis()).min(100) as usize;
+            (t.plugar, t.plugar_texto.to_string(), parte)
+        }
+        None => {
+            // O teclado pode estar em um hub ligado nesta entrada.
+            let portas = app.leitura.iter().flat_map(|l| &l.portas);
+            let fixo = teclado_ou_mouse(
+                portas.filter(|p| entrada.portas.iter().any(|e| *e == p.local || atras_de(&p.local, e))),
+            );
+            let texto = match fixo {
+                Some(i) => format!("{}\n\n{}", t.tirar_fixo.replace("{fixo}", t.fixo[i]), t.tirar_texto),
+                None => t.tirar_texto.to_string(),
+            };
+            (t.tirar, texto, 0)
+        }
+    };
+    if app.erro_de_leitura || da_entrada(entrada, app.leitura.as_ref()).status().is_none() {
+        texto += &format!("\n\n{}", t.erro_usb);
+    }
+    Some((titulo.replace("{nome}", &nome), texto, passou))
+}
+
+/// Fica aberto até sair o resultado ou a pessoa cancelar.
+unsafe fn esperar_teste(hwnd: HWND) {
+    let t = textos();
+    let Some((titulo, texto, _)) = com_app(andamento).flatten() else { return };
+    let (janela, cancelar) = (HSTRING::from(t.titulo), HSTRING::from(t.cancelar));
+    let (titulo_w, texto_w) = (HSTRING::from(&titulo), HSTRING::from(&texto));
+    let mostrado = RefCell::new((titulo, texto));
+    let botao = TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(cancelar.as_ptr()) };
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: hwnd,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION
+            | TDF_POSITION_RELATIVE_TO_WINDOW
+            | TDF_CALLBACK_TIMER
+            | TDF_SHOW_PROGRESS_BAR,
+        pszWindowTitle: PCWSTR(janela.as_ptr()),
+        pszMainInstruction: PCWSTR(titulo_w.as_ptr()),
+        pszContent: PCWSTR(texto_w.as_ptr()),
+        cButtons: 1,
+        pButtons: &botao,
+        pfCallback: Some(proc_teste),
+        lpCallbackData: &raw const mostrado as isize,
+        ..Default::default()
+    };
+    _ = unsafe { TaskDialogIndirect(&config, None, None, None) };
+}
+
+/// O TaskDialog chama a cada 200 ms. `mostrado` é o título e o texto que já estão na tela.
+unsafe extern "system" fn proc_teste(
+    hwnd: HWND,
+    aviso: TASKDIALOG_NOTIFICATIONS,
+    _: WPARAM,
+    _: LPARAM,
+    mostrado: isize,
+) -> HRESULT {
+    if aviso != TDN_TIMER {
+        return S_OK;
+    }
+    unsafe {
+        let mandar = |msg: TASKDIALOG_MESSAGES, wparam: usize, lparam: isize| {
+            SendMessageW(hwnd, msg.0 as u32, Some(WPARAM(wparam)), Some(LPARAM(lparam)));
+        };
+        let Some((titulo, texto, passou)) = com_app(andamento).flatten() else {
+            mandar(TDM_CLICK_BUTTON, IDCANCEL.0 as usize, 0);
+            return S_OK;
+        };
+        mandar(TDM_SET_PROGRESS_BAR_POS, passou, 0);
+        let mostrado = &*(mostrado as *const RefCell<(String, String)>);
+        let antes = mostrado.replace((titulo.clone(), texto.clone()));
+        for (elemento, antes, novo) in [(TDE_MAIN_INSTRUCTION, antes.0, titulo), (TDE_CONTENT, antes.1, texto)] {
+            if antes != novo {
+                let novo = HSTRING::from(novo);
+                mandar(TDM_SET_ELEMENT_TEXT, elemento.0 as usize, novo.as_ptr() as isize);
+            }
+        }
+    }
+    S_OK
+}
+
+unsafe fn mostrar_resultado(hwnd: HWND, entrada: &Entrada, resultado: ResultadoDoTeste) {
+    let t = textos();
+    let nome = nome_e_local(entrada);
+    let mut partes: Vec<String> = vec![];
+    let (icone, titulo) = match resultado {
+        ResultadoDoTeste::Cancelou => return,
+        ResultadoDoTeste::Funcionou { dispositivo, reduzida } => {
+            let registro = Registro {
+                horario: SystemTime::now(),
+                entrada: entrada.id,
+                tipo: Tipo::Conectou { reduzida },
+                dispositivo,
+                origem: Origem::Lido,
+            };
+            let titulo = com_app(|app| {
+                if reduzida {
+                    partes.push(conselho(app, entrada));
+                }
+                texto_registro(app, &registro)
+            });
+            (TD_INFORMATION_ICON, titulo.unwrap_or_default())
+        }
+        ResultadoDoTeste::Falhou(_) | ResultadoDoTeste::NaoReagiu(_) => {
+            let resposta = unsafe { perguntar_dispositivo(hwnd, &nome) };
+            let falha = com_app(|app| {
+                let (falha, gravar) = responder(app.espera.take()?, resposta);
+                gravar.into_iter().for_each(|r| registrar(app, r));
+                falha.map(|r| (texto_registro(app, &r), r))
+            });
             unsafe { atualizar(hwnd) };
+            match falha.flatten() {
+                None => {
+                    partes.push(t.nao_testada_texto.to_string());
+                    (TD_INFORMATION_ICON, t.nao_testada.replace("{nome}", &nome))
+                }
+                Some((texto, falha)) if falha.tipo == Tipo::NaoReagiu => {
+                    partes.push(t.nao_reagiu_texto.to_string());
+                    (TD_WARNING_ICON, if falha.dispositivo.vid == 0 { t.nao_reagiu_titulo.to_string() } else { texto })
+                }
+                Some((texto, falha)) => {
+                    if falha.dispositivo.vid != 0 {
+                        partes.push(t.pode_ser.to_string());
+                    }
+                    (TD_WARNING_ICON, texto)
+                }
+            }
+        }
+        ResultadoDoTeste::Impedida(status) => {
+            partes.push(t.impedida_texto.to_string());
+            (TD_WARNING_ICON, t.status[status as usize].to_string())
+        }
+        ResultadoDoTeste::OutraEntrada(id) => {
+            let outra = com_app(|app| app.entradas.iter().find(|e| e.id == id).map(nome_e_local)).flatten();
+            let texto = t.outra_entrada_texto.replace("{nome}", &nome).replace("{outra}", &outra.unwrap_or_default());
+            partes.push(texto);
+            (TD_INFORMATION_ICON, t.outra_entrada.to_string())
+        }
+        ResultadoDoTeste::SemCadastro(porta) => {
+            // O resultado promete a pergunta, mesmo que a pessoa já tenha dito "Agora não".
+            com_app(|app| {
+                app.ignoradas.retain(|i| *i != porta);
+                if !app.fila.contains(&porta) {
+                    app.fila.push_back(porta);
+                }
+            });
+            partes.push(t.porta_sem_cadastro_texto.replace("{nome}", &nome));
+            (TD_INFORMATION_ICON, t.porta_sem_cadastro.to_string())
+        }
+    };
+    partes.extend(com_app(|app| veredito(app, entrada.id)).flatten());
+    unsafe {
+        // Plugar o pendrive pode ter aberto o Explorer por cima.
+        _ = SetForegroundWindow(hwnd);
+        perguntar(hwnd, icone, &titulo, &partes.join("\n\n"), &[]);
+    }
+}
+
+/// Qual dispositivo foi plugado no teste? Se nada reagiu, pergunta sempre, e Esc é "Não pluguei
+/// nada". Se falhou, Esc é "Não sei", e não pergunta se o Windows já identificou o dispositivo,
+/// nem se ainda não há dispositivo para listar.
+unsafe fn perguntar_dispositivo(hwnd: HWND, entrada: &str) -> Resposta {
+    let t = textos();
+    let pergunta = com_app(|app| {
+        let pendente = app.espera.as_ref()?.first()?;
+        let nao_reagiu = pendente.tipo == Tipo::NaoReagiu;
+        if pendente.dispositivo.vid != 0 {
+            return None;
+        }
+        let mut dispositivos = ja_funcionaram(&app.historico);
+        for d in &mut dispositivos {
+            d.nome = Some(nome_dispositivo(app, d));
+        }
+        let mesmo_nome = |d: &Dispositivo| dispositivos.iter().filter(|o| o.nome == d.nome).count() > 1;
+        let nomes: Vec<String> = dispositivos
+            .iter()
+            .map(|d| {
+                let nome = d.nome.clone().unwrap_or_default();
+                if mesmo_nome(d) { format!("{nome} [{:04X}:{:04X}]", d.vid, d.pid) } else { nome }
+            })
+            .collect();
+        (nao_reagiu || !dispositivos.is_empty()).then_some((nao_reagiu, dispositivos, nomes))
+    });
+    let Some((nao_reagiu, dispositivos, nomes)) = pergunta.flatten() else { return Resposta::NaoSei };
+    // A primeira opção já vem marcada e vale também para o Esc.
+    let mut opcoes = vec![(t.nao_sei.to_string(), Resposta::NaoSei), (t.outro.to_string(), Resposta::NaoSei)];
+    if nao_reagiu {
+        opcoes.insert(0, (t.nao_pluguei.to_string(), Resposta::NaoPluguei));
+    }
+    opcoes.extend(nomes.into_iter().zip(dispositivos.into_iter().map(Resposta::Dispositivo)));
+    let (itens, mut respostas): (Vec<String>, Vec<Resposta>) = opcoes.into_iter().unzip();
+    let (titulo, texto) = if nao_reagiu {
+        (t.algo_plugado, t.algo_plugado_texto)
+    } else {
+        (t.qual_dispositivo, t.qual_dispositivo_texto)
+    };
+    let mut escolha = Escolha {
+        titulo: titulo.to_string(),
+        texto: texto.replace("{nome}", entrada),
+        itens,
+        escolhido: 0,
+        botao: t.continuar,
+    };
+    let escolhido = if unsafe { escolha.abrir(hwnd) } { escolha.escolhido } else { 0 };
+    respostas.swap_remove(escolhido)
+}
+
+/// Texto, lista e um botão.
+struct Escolha {
+    titulo: String,
+    texto: String,
+    itens: Vec<String>,
+    escolhido: usize,
+    botao: &'static str,
+}
+
+impl Escolha {
+    /// Falso se a pessoa fechou com Esc ou o X.
+    unsafe fn abrir(&mut self, dono: HWND) -> bool {
+        unsafe {
+            let instancia = GetModuleHandleW(None).map(Into::into).ok();
+            let dados = LPARAM(self as *mut Escolha as isize);
+            DialogBoxParamW(instancia, recurso(ESCOLHA), Some(dono), Some(proc_escolha), dados) == IDOK.0 as isize
+        }
+    }
+}
+
+unsafe extern "system" fn proc_escolha(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    unsafe {
+        match msg {
+            WM_INITDIALOG => {
+                SetWindowLongPtrW(hwnd, DWLP_USER, lparam.0);
+                let e = &*(lparam.0 as *const Escolha);
+                _ = SetWindowTextW(hwnd, &HSTRING::from(&e.titulo));
+                _ = SetDlgItemTextW(hwnd, ID_TEXTO, &HSTRING::from(&e.texto));
+                _ = SetDlgItemTextW(hwnd, IDOK.0, &HSTRING::from(e.botao));
+                for item in &e.itens {
+                    let item = HSTRING::from(item);
+                    SendDlgItemMessageW(hwnd, ID_ITENS, LB_ADDSTRING, WPARAM(0), LPARAM(item.as_ptr() as isize));
+                }
+                SendDlgItemMessageW(hwnd, ID_ITENS, LB_SETCURSEL, WPARAM(e.escolhido), LPARAM(0));
+                // ponytail: 7 px por letra, em média; medir o texto se a rolagem lateral sobrar demais.
+                let letras = e.itens.iter().map(|i| i.chars().count()).max().unwrap_or(0);
+                let largura = letras * 7 * GetDpiForWindow(hwnd) as usize / 96;
+                SendDlgItemMessageW(hwnd, ID_ITENS, LB_SETHORIZONTALEXTENT, WPARAM(largura), LPARAM(0));
+                _ = SetForegroundWindow(hwnd);
+                1
+            }
+            WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == IDOK.0 => {
+                let e = &mut *(GetWindowLongPtrW(hwnd, DWLP_USER) as *mut Escolha);
+                let escolhido = SendDlgItemMessageW(hwnd, ID_ITENS, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                e.escolhido = usize::try_from(escolhido).unwrap_or(0);
+                _ = EndDialog(hwnd, IDOK.0 as isize);
+                1
+            }
+            WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == IDCANCEL.0 => {
+                _ = EndDialog(hwnd, IDCANCEL.0 as isize);
+                1
+            }
+            _ => 0,
         }
     }
 }
@@ -657,10 +1513,12 @@ struct Formulario {
     /// Índice em `LOCAIS`.
     local: usize,
     usb_c: bool,
+    /// Texto do botão que fecha sem salvar.
+    cancelar: &'static str,
 }
 
 impl Formulario {
-    /// Falso se a pessoa pulou.
+    /// Falso se a pessoa fechou sem salvar.
     unsafe fn abrir(&mut self, dono: HWND) -> bool {
         unsafe {
             let instancia = GetModuleHandleW(None).map(Into::into).ok();
@@ -671,8 +1529,6 @@ impl Formulario {
 }
 
 unsafe extern "system" fn proc_formulario(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
-    // Em 64 bits, o DWLP_USER do diálogo fica depois de dois ponteiros.
-    const DWLP_USER: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(2 * size_of::<isize>() as i32);
     unsafe {
         let t = textos();
         match msg {
@@ -687,7 +1543,7 @@ unsafe extern "system" fn proc_formulario(hwnd: HWND, msg: u32, wparam: WPARAM, 
                     (ID_ROTULO_LOCAL, t.local),
                     (ID_USB_C, t.usb_c),
                     (IDOK.0, t.salvar),
-                    (IDCANCEL.0, t.pular),
+                    (IDCANCEL.0, f.cancelar),
                 ] {
                     _ = SetDlgItemTextW(hwnd, id, &HSTRING::from(texto));
                 }
@@ -723,7 +1579,7 @@ unsafe extern "system" fn proc_formulario(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 _ = EndDialog(hwnd, IDOK.0 as isize);
                 1
             }
-            // Pular, Esc e o X.
+            // Pular, Agora não, Cancelar, Esc e o X.
             WM_COMMAND if (wparam.0 & 0xFFFF) as i32 == IDCANCEL.0 => {
                 _ = EndDialog(hwnd, IDCANCEL.0 as isize);
                 1
@@ -749,6 +1605,7 @@ unsafe fn atualizar(hwnd: HWND) {
         }
         let chaves = |t: &Tela| t.linhas.iter().map(|l| (l.id, l.grupo)).collect::<Vec<_>>();
         let refazer = chaves(&tela) != chaves(&antes);
+        let marcada = usize::try_from(linha_selecionada(hwnd)).ok().and_then(|i| antes.linhas.get(i)).map(|l| l.id);
         if refazer {
             lista(hwnd, LVM_DELETEALLITEMS, 0, 0);
         }
@@ -767,6 +1624,14 @@ unsafe fn atualizar(hwnd: HWND) {
                 }
             }
         }
+        // Refazer a lista perde a seleção.
+        if refazer && let Some(i) = tela.linhas.iter().position(|l| Some(l.id) == marcada) {
+            let estado = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+            let item = LVITEMW { state: estado, stateMask: estado, ..Default::default() };
+            lista(hwnd, LVM_SETITEMSTATE, i, &raw const item as isize);
+            lista(hwnd, LVM_ENSUREVISIBLE, i, 0);
+        }
+        ligar_botoes(hwnd);
     }
 }
 
@@ -774,7 +1639,7 @@ fn montar_tela(app: &App) -> Tela {
     let t = textos();
     let mut aviso = if app.bloqueado {
         t.bloqueado
-    } else if app.cadastro.is_some() {
+    } else if app.cadastrando {
         t.plugue
     } else if app.entradas.is_empty() {
         t.convite
@@ -782,24 +1647,135 @@ fn montar_tela(app: &App) -> Tela {
         t.normal
     }
     .to_string();
+    // Se houver mais de um, vale o que foi plugado por último.
+    let reduzida = app
+        .entradas
+        .iter()
+        .filter(|e| !app.cadastrando && da_entrada(e, app.leitura.as_ref()).reduzida())
+        .max_by_key(|e| e.portas.iter().filter_map(|p| app.conexoes.get(p)).max());
+    if let Some(entrada) = reduzida {
+        aviso = conselho(app, entrada);
+    }
     if app.erro_de_leitura {
         aviso += &format!("\n{}", t.erro_usb);
     } else if app.leitura.as_ref().is_some_and(|l| !l.erros.is_empty()) {
         aviso += &format!("\n{}", t.erro_hub);
     }
+    if app.erro_historico {
+        aviso += &format!("\n{}", t.erro_historico);
+    }
     let linhas = app.entradas.iter().map(|e| {
-        let portas: Vec<&Porta> =
-            app.leitura.iter().flat_map(|l| &l.portas).filter(|p| e.portas.contains(&p.local)).collect();
-        let fisica = portas::Entrada { portas };
+        let fisica = da_entrada(e, app.leitura.as_ref());
         let agora = if app.leitura.is_none() { t.lendo.to_string() } else { texto_agora(&fisica) };
         Linha {
             id: e.id,
             grupo: e.local as usize,
-            // O histórico só começa a ser gravado na Tarefa 4.
-            colunas: [e.nome.clone(), texto_tipo(fisica.versao(), e.usb_c), agora, t.sem_teste.to_string()],
+            colunas: [e.nome.clone(), texto_tipo(fisica.versao(), e.usb_c), agora, ultimo_resultado(app, e.id)],
         }
     });
-    Tela { aviso, botao: if app.cadastro.is_some() { t.concluir } else { t.cadastrar }, linhas: linhas.collect() }
+    let mut linhas: Vec<Linha> = linhas.collect();
+    linhas.sort_by(|a, b| a.grupo.cmp(&b.grupo).then_with(|| comparar_nomes(&a.colunas[0], &b.colunas[0])));
+    Tela { aviso, botao: if app.cadastrando { t.concluir } else { t.cadastrar }, linhas }
+}
+
+/// Na ordem do idioma da pessoa, com "2" antes de "10".
+fn comparar_nomes(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (HSTRING::from(a), HSTRING::from(b));
+    let regras = NORM_IGNORECASE | SORT_DIGITSASNUMBERS;
+    // 1, 2 e 3: antes, igual e depois.
+    unsafe { CompareStringEx(PCWSTR::null(), regras, &a, &b, None, None, None) }.0.cmp(&2)
+}
+
+/// Provável defeito ou instável, se for o caso.
+fn veredito(app: &App, entrada: u64) -> Option<String> {
+    let (t, agora) = (textos(), SystemTime::now());
+    if provavel_defeito(entrada, &app.historico, agora) {
+        return Some(t.defeito.to_string());
+    }
+    instavel(entrada, &app.historico, agora).map(|n| t.instavel.replace("{n}", &n.to_string()))
+}
+
+fn ultimo_resultado(app: &App, entrada: u64) -> String {
+    veredito(app, entrada).unwrap_or_else(|| {
+        let e_resultado = |r: &&Registro| {
+            r.entrada == entrada && matches!(r.tipo, Tipo::Conectou { .. } | Tipo::Falhou { .. } | Tipo::NaoReagiu)
+        };
+        let ultimo = app.historico.iter().rev().find(e_resultado);
+        ultimo.map_or(textos().sem_teste.to_string(), |r| texto_registro(app, r))
+    })
+}
+
+fn texto_registro(app: &App, r: &Registro) -> String {
+    let t = textos();
+    let identificado = r.dispositivo.vid != 0;
+    let modelo = match r.tipo {
+        Tipo::Conectou { reduzida: false } => t.funcionou,
+        Tipo::Conectou { reduzida: true } => t.funcionou_reduzida,
+        Tipo::Falhou { .. } if identificado => t.falhou,
+        Tipo::Falhou { .. } => t.falhou_sem_nome,
+        Tipo::NaoReagiu if identificado => t.nao_reagiu_com,
+        Tipo::NaoReagiu => t.nao_reagiu,
+        Tipo::Desconectou => t.desconectou,
+        Tipo::QuedaRapida => t.queda,
+    };
+    modelo.replace("{data}", &data(r.horario)).replace("{dispositivo}", &nome_dispositivo(app, &r.dispositivo))
+}
+
+/// O nome pode chegar ao Windows depois da conexão: procura também na leitura e no histórico.
+fn nome_dispositivo(app: &App, d: &Dispositivo) -> String {
+    if d.vid == 0 {
+        return d.nome.clone().unwrap_or(textos().sem_identificacao.to_string());
+    }
+    let na_leitura = || {
+        let mut portas = app.leitura.iter().flat_map(|l| &l.portas);
+        portas.find_map(|p| match &p.conexao {
+            Ok(c) if (c.vid, c.pid) == (d.vid, d.pid) => p.dispositivo.clone(),
+            _ => None,
+        })
+    };
+    let no_historico =
+        || app.historico.iter().rev().filter(|r| r.dispositivo.mesmo(d)).find_map(|r| r.dispositivo.nome.clone());
+    d.nome.clone().or_else(na_leitura).or_else(no_historico).unwrap_or_else(|| format!("{:04X}:{:04X}", d.vid, d.pid))
+}
+
+/// Data curta e hora, no fuso e no formato do Windows.
+fn data(horario: SystemTime) -> String {
+    // FILETIME: intervalos de 100 ns desde 1601.
+    let desde_1970 = horario.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let desde_1601 = desde_1970 * 10_000 + 116_444_736_000_000_000;
+    let arquivo = FILETIME { dwLowDateTime: desde_1601 as u32, dwHighDateTime: (desde_1601 >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let (mut dia, mut hora) = ([0u16; 80], [0u16; 80]);
+    unsafe {
+        _ = FileTimeToSystemTime(&arquivo, &mut utc);
+        _ = SystemTimeToTzSpecificLocalTime(None, &utc, &mut local);
+        let usuario = PCWSTR::null();
+        GetDateFormatEx(usuario, DATE_SHORTDATE, Some(&local), PCWSTR::null(), Some(&mut dia), PCWSTR::null());
+        GetTimeFormatEx(usuario, TIME_NOSECONDS, Some(&local), PCWSTR::null(), Some(&mut hora));
+    }
+    let texto = |t: &[u16]| String::from_utf16_lossy(t.split(|c| *c == 0).next().unwrap_or_default());
+    format!("{} {}", texto(&dia), texto(&hora))
+}
+
+/// O que fazer com um dispositivo 3.x ligado em velocidade 2.0 nesta entrada.
+fn conselho(app: &App, entrada: &Entrada) -> String {
+    let t = textos();
+    let fisica = |e: &Entrada| da_entrada(e, app.leitura.as_ref());
+    let inicio = t.reduzida.replace("{nome}", &nome_e_local(entrada));
+    if fisica(entrada).versao() == Some("3.x") && !reduzida_de_novo(entrada.id, &app.historico) {
+        return inicio + t.replugar;
+    }
+    let agora = SystemTime::now();
+    let livre = |e: &&Entrada| {
+        let outra = fisica(e);
+        e.id != entrada.id
+            && outra.versao() == Some("3.x")
+            && outra.status() == Some(0)
+            && !provavel_defeito(e.id, &app.historico, agora)
+    };
+    // Três bastam, e cabem na linha acima da lista.
+    let livres: Vec<String> = app.entradas.iter().filter(livre).take(3).map(nome_e_local).collect();
+    if livres.is_empty() { inicio + t.sem_livre } else { inicio + &t.trocar.replace("{livres}", &livres.join(", ")) }
 }
 
 fn texto_tipo(versao: Option<&str>, usb_c: bool) -> String {
@@ -825,6 +1801,19 @@ unsafe fn perguntar(
     texto: &str,
     botoes: &[(MESSAGEBOX_RESULT, &str)],
 ) -> MESSAGEBOX_RESULT {
+    unsafe { perguntar_com(dono, icone, titulo, texto, botoes, 0, TASKDIALOG_FLAGS::default()) }
+}
+
+/// `padrao` é o ID do botão que responde ao Enter; 0 é o primeiro.
+unsafe fn perguntar_com(
+    dono: HWND,
+    icone: PCWSTR,
+    titulo: &str,
+    texto: &str,
+    botoes: &[(MESSAGEBOX_RESULT, &str)],
+    padrao: i32,
+    opcoes: TASKDIALOG_FLAGS,
+) -> MESSAGEBOX_RESULT {
     let (janela, titulo, texto) = (HSTRING::from(textos().titulo), HSTRING::from(titulo), HSTRING::from(texto));
     let rotulos: Vec<HSTRING> = botoes.iter().map(|(_, r)| HSTRING::from(*r)).collect();
     let botoes: Vec<TASKDIALOG_BUTTON> = botoes
@@ -835,13 +1824,14 @@ unsafe fn perguntar(
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         hwndParent: dono,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | opcoes,
         pszWindowTitle: PCWSTR(janela.as_ptr()),
         Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: icone },
         pszMainInstruction: PCWSTR(titulo.as_ptr()),
         pszContent: PCWSTR(texto.as_ptr()),
         cButtons: botoes.len() as u32,
         pButtons: botoes.as_ptr(),
+        nDefaultButton: padrao,
         ..Default::default()
     };
     let mut escolha = IDCANCEL.0;

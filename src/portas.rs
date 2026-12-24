@@ -1,5 +1,7 @@
 //! Junção das portas em entradas e textos de status. Não depende do Windows.
 
+use crate::dados;
+
 /// Uma porta lógica de um hub. Uma entrada 3.x física são duas destas.
 pub struct Porta {
     /// Link simbólico do hub, já passado por `normalizar_hub`.
@@ -41,6 +43,10 @@ const ACESSIVEL: u32 = 1;
 pub const VARIAS_COMPANHEIRAS: u32 = 4;
 const TIPO_C: u32 = 8;
 
+// Bits de `Porta::flags`.
+const OPERANDO_EM_3X: u32 = 1;
+const CAPAZ_DE_3X: u32 = 2;
+
 /// O mesmo hub aparece como `\\?\USB#...`, `\??\USB#...` ou `USB#...`.
 pub fn normalizar_hub(link: &str) -> String {
     let link = link.to_lowercase();
@@ -50,6 +56,13 @@ pub fn normalizar_hub(link: &str) -> String {
         }
     }
     link
+}
+
+impl Porta {
+    /// O dispositivo é 3.x, mas ligou em velocidade 2.0.
+    pub fn reduzida(&self) -> bool {
+        self.flags.is_some_and(|f| f & CAPAZ_DE_3X != 0 && f & OPERANDO_EM_3X == 0)
+    }
 }
 
 pub struct Entrada<'a> {
@@ -78,6 +91,40 @@ pub fn juntar(portas: &[Porta]) -> Vec<Entrada<'_>> {
         }
     }
     entradas.into_iter().map(|(_, e)| e).collect()
+}
+
+/// Entradas cadastradas que podem ser a outra metade desta, quando a placa não informa o par:
+/// uma porta só, na mesma controladora, uma metade só 3.x e a outra só 2.0 ou menor.
+pub fn candidatas<'a>(nova: &Entrada, cadastradas: &'a [dados::Entrada], portas: &[Porta]) -> Vec<&'a dados::Entrada> {
+    let [nova] = nova.portas[..] else { return vec![] };
+    let combina = |outra: &Porta| {
+        controladora(&nova.local).is_some_and(|c| controladora(&outra.local) == Some(c))
+            && matches!((so_3x(nova), so_3x(outra)), (Some(a), Some(b)) if a != b)
+    };
+    cadastradas
+        .iter()
+        .filter(|e| matches!(&e.portas[..], [unica] if portas.iter().any(|p| p.local == *unica && combina(p))))
+        .collect()
+}
+
+/// `None` se `local` não é um caminho físico.
+fn controladora(local: &str) -> Option<&str> {
+    local.split_once("#USBROOT(").map(|(c, _)| c)
+}
+
+/// Verdadeiro para só 3.x, falso para só 2.0 ou menor, `None` se aceita os dois ou não dá para saber.
+fn so_3x(porta: &Porta) -> Option<bool> {
+    let protocolos = *porta.protocolos.as_ref().ok()?;
+    match (protocolos & USB300 != 0, protocolos & (USB110 | USB200) != 0) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// A porta é de um hub ligado, direto ou por outro hub, na porta `acima`. Os dois são `Porta::local`.
+pub fn atras_de(porta: &str, acima: &str) -> bool {
+    porta.strip_prefix(acima).is_some_and(|resto| resto.starts_with("#USB("))
 }
 
 impl Entrada<'_> {
@@ -120,6 +167,13 @@ impl Entrada<'_> {
     /// O que a placa informa, e ela pode errar.
     pub fn usb_c(&self) -> bool {
         self.portas.iter().any(|p| p.conector.as_ref().is_ok_and(|c| c.propriedades & TIPO_C != 0))
+    }
+
+    /// Um dispositivo 3.x está ligado em velocidade 2.0. Um hub 3.x ocupa as duas metades, e
+    /// a metade 2.0 dele não conta.
+    pub fn reduzida(&self) -> bool {
+        let ligadas = || self.portas.iter().filter(|p| matches!(p.conexao, Ok(c) if c.status == 1));
+        ligadas().any(|p| p.reduzida()) && !ligadas().any(|p| p.flags.is_some_and(|f| f & OPERANDO_EM_3X != 0))
     }
 
     /// O status mais importante entre as metades.
@@ -270,5 +324,70 @@ mod tests {
         let entradas = juntar(&portas);
         assert_eq!(entradas[0].status(), Some(1));
         assert!(entradas[0].situacao().contains("ERRO ao ler conexão da porta 17: acesso negado"));
+    }
+
+    const PC: &str = "PCIROOT(0)#PCI(0201)#USBROOT(0)";
+
+    fn cadastrada(id: u64, portas: &[&Porta]) -> dados::Entrada {
+        let portas = portas.iter().map(|p| p.local.clone()).collect();
+        dados::Entrada { id, nome: "azul".into(), local: dados::Local::Frente, usb_c: false, portas }
+    }
+
+    /// `portas[0]` é a nova; as outras formam uma entrada cadastrada.
+    fn junta(portas: &[Porta]) -> bool {
+        let entradas = [cadastrada(7, &portas[1..].iter().collect::<Vec<_>>())];
+        let nova = Entrada { portas: vec![&portas[0]] };
+        candidatas(&nova, &entradas, portas).iter().any(|e| e.id == 7)
+    }
+
+    #[test]
+    fn metades_da_mesma_controladora_se_juntam() {
+        // As portas 1 e 4 do PC de mesa, nas duas ordens.
+        assert!(junta(&[porta(PC, 4, 2, 1, None), porta(PC, 1, 4, 1, None)]));
+        assert!(junta(&[porta(PC, 1, 4, 1, None), porta(PC, 4, 3, 1, None)]));
+    }
+
+    #[test]
+    fn o_que_nao_se_junta() {
+        let outro = "PCIROOT(0)#PCI(0801)#USBROOT(0)";
+        assert!(!junta(&[porta(PC, 1, 4, 1, None), porta(outro, 4, 2, 1, None)]));
+        assert!(!junta(&[porta(PC, 1, 2, 1, None), porta(PC, 4, 2, 1, None)]));
+        assert!(!junta(&[porta(PC, 1, 4, 1, None), porta(PC, 4, 4, 1, None)]));
+        // Aceita 2.0 e 3.x na mesma porta: não é metade.
+        assert!(!junta(&[porta(PC, 1, 4, 1, None), porta(PC, 4, 7, 1, None)]));
+        // A cadastrada já tem duas portas.
+        assert!(!junta(&[porta(PC, 1, 4, 1, None), porta(PC, 4, 2, 1, None), porta(PC, 5, 4, 1, None)]));
+        // Sem caminho físico, não dá para saber a controladora.
+        assert!(!junta(&[porta("usb#hub", 1, 4, 1, None), porta("usb#hub", 4, 2, 1, None)]));
+
+        // A nova já tem as duas metades.
+        let portas = [porta(PC, 1, 4, 1, None), porta(PC, 2, 2, 1, None), porta(PC, 4, 2, 1, None)];
+        let nova = Entrada { portas: vec![&portas[0], &portas[1]] };
+        assert!(candidatas(&nova, &[cadastrada(7, &[&portas[2]])], &portas).is_empty());
+    }
+
+    #[test]
+    fn velocidade_reduzida_considera_as_duas_metades() {
+        let reduzida = |metades: [(i32, u32); 2]| {
+            let portas = metades.map(|(status, flags)| Porta {
+                conexao: Ok(Conexao { status, vid: 1, pid: 2, hub: false }),
+                flags: Some(flags),
+                ..porta(PC, 1, 3, 1, None)
+            });
+            Entrada { portas: portas.iter().collect() }.reduzida()
+        };
+        assert!(reduzida([(1, CAPAZ_DE_3X), (0, 0)]));
+        assert!(!reduzida([(0, CAPAZ_DE_3X), (0, 0)]));
+        assert!(!reduzida([(1, 0), (0, 0)]));
+        // Hub 3.x, ligado nas duas metades.
+        assert!(!reduzida([(1, CAPAZ_DE_3X), (1, CAPAZ_DE_3X | OPERANDO_EM_3X)]));
+    }
+
+    #[test]
+    fn portas_de_hub() {
+        assert!(atras_de("R#USB(1)#USB(2)", "R#USB(1)"));
+        assert!(atras_de("R#USB(1)#USB(4)#USB(2)", "R#USB(1)"));
+        assert!(!atras_de("R#USB(1)", "R#USB(1)"));
+        assert!(!atras_de("R#USB(10)#USB(2)", "R#USB(1)"));
     }
 }
