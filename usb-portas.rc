@@ -3,6 +3,8 @@
 
 // Provisório, como o nome do app.
 1 ICON "assets/usb-portas.ico"
+// Na bandeja, depois de uma falha.
+2 ICON "assets/usb-portas-alerta.ico"
 
 // Manifesto da aplicação (RT_MANIFEST = 24, ID 1): Common Controls v6 e DPI.
 1 24 "usb-portas.exe.manifest"

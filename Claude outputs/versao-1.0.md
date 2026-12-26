@@ -232,23 +232,70 @@ Não faça commit.
 
 **Conferir:** com o app parado na bandeja, o uso de CPU fica em 0% no Gerenciador de Tarefas.
 
-## Tarefa 6: loja
+## Tarefa 6: nome e loja
 
-Depende do nome do app.
+O nome é **PortCare**, reservado no Partner Center em 24/12/2026. Só comece depois que o ajuste do "Não incomodar" estiver testado e com commit.
+
+| Campo | Valor |
+| --- | --- |
+| Package/Identity/Name | `CoisadeDevApps.PortCare` |
+| Package/Identity/Publisher | `CN=0FDA07E2-F9C2-4392-B8D1-8839B0F49B1A` |
+| PublisherDisplayName | `Coisa de Dev Apps` |
+| Package Family Name | `CoisadeDevApps.PortCare_afwqyy0ayes54` |
+| ID da Store | `9PPB6R9W4VZR` |
 
 ```text
-Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 6.
+Leia o CLAUDE.md e "Claude outputs/versao-1.0.md". Faça só a Tarefa 6. Use
+../keyboard_lock como referência, sem alterar nada lá.
 
-1. Copie de ../keyboard_lock a licença de teste (trial_expired) e a pasta
-   packaging, e adapte para este app. Não altere nada em keyboard_lock.
-2. No AppxManifest, declare só runFullTrust, sem allowElevation e sem serviço.
-3. Inclua a inicialização com o Windows (windows.startupTask), desligada por
-   padrão. A pessoa liga nas Configurações do Windows.
-4. Escreva PRIVACY.md e PRIVACY.pt-BR.md: nomes e histórico ficam só no
-   computador e nada é enviado.
+Nome:
+1. O app agora se chama PortCare. Troque o crate, a biblioteca e o executável
+   para portcare, os nomes dos arquivos .rc, .manifest e .ico, a classe da
+   janela, o título em PT e EN e a pasta de dados, que passa a ser
+   %LOCALAPPDATA%\Coisa de Dev Apps\PortCare. Não escreva migração: nenhum
+   cliente usa a pasta antiga. Não renomeie a pasta do repositório. Atualize
+   o CLAUDE.md.
+2. Versão 1.0.0. Acrescente VERSIONINFO ao .rc, com FileDescription e
+   ProductName "PortCare" e CompanyName "Coisa de Dev Apps". Hoje o balão
+   mostra "usb-portas.exe" como nome do app.
 
-Não faça commit.
+Licença de teste:
+3. Copie trial_expired do KeyPause e o aviso que abre a loja, com textos em PT
+   e EN. Verifique depois da checagem de cópia já aberta e antes de criar a
+   janela. Com --bandeja e o teste vencido, saia em silêncio: a loja não pode
+   abrir sozinha toda vez que o Windows inicia.
+
+Pacote:
+4. Crie packaging/ com AppxManifest.xml, make-layout.sh, pack.cmd e Assets.
+   Use os valores da tabela, versão 1.0.0.0 e MinVersion 10.0.19041.0. A única
+   capacidade é runFullTrust. Sem allowElevation e sem serviço. O pacote leva
+   só portcare.exe, sem o diagnostico.exe.
+5. Declare windows.startupTask com desktop:Extension, TaskId "PortCare" e
+   Enabled="false". Passe --bandeja com uap10:Parameters. É esse atributo que
+   exige o Windows 10 2004 (19041).
+6. Na Ajuda, explique em PT e EN que, para abrir junto com o Windows, a pessoa
+   liga o PortCare em Configurações > Aplicativos > Inicialização.
+7. Gere os PNGs de Assets a partir do ícone atual. Ele ainda é provisório.
+8. make-layout.sh monta target/msix-layout e copia para a subpasta
+   portcare-layout da pasta compartilhada. Se a pasta compartilhada não
+   existir, avise e não crie. Não apague nada fora de target e dessa subpasta.
+
+Privacidade:
+9. Escreva PRIVACY.md e PRIVACY.pt-BR.md no modelo do KeyPause. Confira em
+   src/dados.rs tudo o que o app grava e liste: nomes das entradas, histórico
+   com data e dispositivo, portas ignoradas. Fica só no computador e nada é
+   enviado. A versão da loja só consulta a licença pelo serviço da Microsoft.
+   O repositório é privado: não diga que o código é aberto nem aponte para
+   issues. Contato: o mesmo e-mail do KeyPause.
+
+Rode cargo test, o build de release e o make-layout.sh. Confira que
+"usb-portas", "usb_portas" e "UsbPortas" só restam onde se fala da pasta do
+repositório ou do histórico do projeto. Não faça commit.
 ```
+
+**Conferir no Windows:** instalar a pasta `portcare-layout` com o Modo de desenvolvedor, ligar a inicialização nas Configurações e reiniciar: o PortCare deve aparecer só na bandeja. Fora da loja, a licença de teste não é verificada.
+
+**Antes de enviar à loja:** ícone definitivo, endereço público para a política de privacidade (o repositório é privado), capturas e textos da página.
 
 ## Quando a 1.0 está pronta
 
