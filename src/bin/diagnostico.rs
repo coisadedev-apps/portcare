@@ -34,8 +34,8 @@ mod comandos {
     use windows::Win32::System::Console::GetConsoleOutputCP;
     use windows::Win32::System::SystemInformation::GetLocalTime;
 
-    use usb_portas::leitura::ler;
-    use usb_portas::portas::{Entrada, Porta, juntar};
+    use portcare::leitura::ler;
+    use portcare::portas::{Entrada, Porta, juntar};
 
     pub fn listar(bruto: bool) -> Result<(), String> {
         let leitura = ler()?;

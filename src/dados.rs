@@ -259,7 +259,7 @@ mod tests {
 
     /// Pasta que ainda não existe, uma por teste.
     fn pasta(teste: &str) -> PathBuf {
-        let pasta = std::env::temp_dir().join(format!("usb-portas-{}-{teste}", std::process::id()));
+        let pasta = std::env::temp_dir().join(format!("portcare-{}-{teste}", std::process::id()));
         _ = fs::remove_dir_all(&pasta);
         pasta
     }

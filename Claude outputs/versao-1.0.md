@@ -34,7 +34,7 @@ São 6 tarefas, nesta ordem. Cole uma por vez no Claude Code. Cada uma compila, 
 | Regras | Em `src/motor.rs`, sem nada do Windows. Recebe leituras com horário e devolve eventos | `cargo test` roda no Fedora |
 | Leitura | Ao receber `WM_DEVICECHANGE`, ler a cada 250 ms por 5 s. Durante cadastro e teste, ler a cada 250 ms o tempo todo. Fora disso, não ler | Pega quedas rápidas sem consultar o USB o dia inteiro |
 | Segundo plano | Fechar a janela deixa o app na bandeja. "Sair" fica no menu | Falha que vai e volta só aparece se o app estiver aberto |
-| Dados | Dois arquivos de texto com campos separados por tabulação em `%LOCALAPPDATA%\Coisa de Dev Apps\UsbPortas\` | Sem dependência nova. Nada sai do computador |
+| Dados | Dois arquivos de texto com campos separados por tabulação em `%LOCALAPPDATA%\Coisa de Dev Apps\PortCare\` | Sem dependência nova. Nada sai do computador |
 | Dependências | Só o crate `windows` e o `embed-resource`, como no KeyPause | |
 
 ## Textos que o app pode usar

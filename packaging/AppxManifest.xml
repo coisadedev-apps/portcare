@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap10 desktop rescap">
+
+  <!-- Valores do Partner Center (Identidade do produto). Não alterar. -->
+  <Identity
+    Name="CoisadeDevApps.PortCare"
+    Publisher="CN=0FDA07E2-F9C2-4392-B8D1-8839B0F49B1A"
+    Version="1.0.0.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>PortCare</DisplayName>
+    <PublisherDisplayName>Coisa de Dev Apps</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <!-- 19041 (Windows 10 2004) por causa do uap10:Parameters. -->
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="pt-BR" />
+    <Resource Language="en-US" />
+  </Resources>
+
+  <Applications>
+    <Application Id="PortCare" Executable="portcare.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="PortCare"
+        Description="Mostra as entradas USB e ajuda a descobrir quais falham"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png" />
+      <Extensions>
+        <!-- Desligado: a pessoa liga em Configurações > Aplicativos > Inicialização. -->
+        <desktop:Extension
+          Category="windows.startupTask"
+          Executable="portcare.exe"
+          EntryPoint="Windows.FullTrustApplication"
+          uap10:Parameters="--bandeja">
+          <desktop:StartupTask TaskId="PortCare" Enabled="false" DisplayName="PortCare" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

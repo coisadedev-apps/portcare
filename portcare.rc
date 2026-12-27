@@ -1,20 +1,47 @@
 #include <windows.h>
 #include <commctrl.h>
 
-// Provisório, como o nome do app.
-1 ICON "assets/usb-portas.ico"
+// Provisório.
+1 ICON "assets/portcare.ico"
 // Na bandeja, depois de uma falha.
-2 ICON "assets/usb-portas-alerta.ico"
+2 ICON "assets/portcare-alerta.ico"
 
 // Manifesto da aplicação (RT_MANIFEST = 24, ID 1): Common Controls v6 e DPI.
-1 24 "usb-portas.exe.manifest"
+1 24 "portcare.exe.manifest"
+
+// O nome que o Windows mostra no balão e no Gerenciador de Tarefas.
+// A versão também está em Cargo.toml e packaging/AppxManifest.xml.
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Coisa de Dev Apps"
+            VALUE "FileDescription", "PortCare"
+            VALUE "FileVersion", "1.0.0"
+            VALUE "InternalName", "portcare"
+            VALUE "OriginalFilename", "portcare.exe"
+            VALUE "ProductName", "PortCare"
+            VALUE "ProductVersion", "1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
 
 // Os textos vêm de src/janela.rs, em português ou inglês. Os IDs também estão lá.
 
 // Janela principal. Posição e tamanho dos controles são calculados em `arrumar`.
 100 DIALOGEX 0, 0, 420, 240
 STYLE WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | DS_CENTER
-CLASS "UsbPortas"
+CLASS "PortCare"
 FONT 9, "Segoe UI"
 BEGIN
     LTEXT "", 101, 0, 0, 10, 10, SS_NOPREFIX

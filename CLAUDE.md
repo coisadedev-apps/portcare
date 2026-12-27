@@ -1,6 +1,6 @@
-# App de portas USB (nome a definir)
+# PortCare
 
-`usb-portas` é o nome provisório da pasta, do crate e do binário.
+O crate e o binário se chamam `portcare`. A pasta do repositório continua `usb-portas`, o nome provisório.
 
 ## Objetivo
 App pequeno para Windows, para o usuário comum: mostra as entradas USB do computador e o tipo de cada uma (2.0, 3.x, USB-C) e ajuda a descobrir quais falham. Problema real de origem: entradas na frente e atrás do PC, algumas falhando, e a pessoa trocando os dispositivos de lugar até funcionar.
@@ -11,6 +11,7 @@ Protótipo testado em um PC de mesa e um notebook (23/12/2026). Agora: versão 1
 ## Stack
 - Rust, crate `windows` (Win32 API). Nada de framework de UI.
 - Desenvolvido no Fedora com cross-compile: `cargo build --target x86_64-pc-windows-gnu`.
+- Pacote da loja: `packaging/make-layout.sh` monta a pasta do MSIX e `packaging/pack.cmd` gera o `.msix` no Windows. Para testar sem o `.msix`, antes de registrar, copiar `portcare-layout`, no Windows, para uma pasta nova dentro de `C:\Users\igorg`: registrado direto da pasta copiada pelo Linux, o app não abre (erro 0x80070057), por causa das permissões. A versão fica em três lugares: `Cargo.toml`, `portcare.rc` e `packaging/AppxManifest.xml`.
 - Teste no Windows do dual boot, em PC real. A VM mostra portas virtuais, não as do computador.
 - Pasta compartilhada com o Windows: `/home/faker/Área de trabalho/Linux_windows/Linux_Windows/`. Ao terminar um build de release, copiar o `.exe` para lá. Se a pasta não existir, a partição do Windows não está montada: avisar o Igor, não criar a pasta.
 

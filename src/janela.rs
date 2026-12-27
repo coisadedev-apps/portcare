@@ -7,24 +7,26 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use usb_portas::avisos::Avisos;
-use usb_portas::dados::{
+use portcare::avisos::Avisos;
+use portcare::dados::{
     Entrada, Local, Origem, Registro, acrescentar_historico, apagar_historico, gravar_entradas,
     gravar_ignoradas, ler_entradas, ler_historico, ler_ignoradas, novo_id,
 };
-use usb_portas::leitura::{self, Leitura};
-use usb_portas::motor::{
+use portcare::leitura::{self, Leitura};
+use portcare::motor::{
     Dispositivo, Motor, Tipo, dica, instavel, ja_funcionaram, provavel_defeito, quedas_rapidas, reduzida_de_novo,
     ultima_conexao,
 };
-use usb_portas::portas::{self, Porta, atras_de, candidatas, juntar};
-use usb_portas::teste::{PRAZO, Resposta, Resultado as ResultadoDoTeste, Teste, responder};
+use portcare::portas::{self, Porta, atras_de, candidatas, juntar};
+use portcare::teste::{PRAZO, Resposta, Resultado as ResultadoDoTeste, Teste, responder};
+use windows::Services::Store::StoreContext;
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::{
     CompareStringEx, DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, GetUserDefaultUILanguage, NORM_IGNORECASE,
     SORT_DIGITSASNUMBERS, TIME_NOSECONDS,
 };
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -60,7 +62,7 @@ const MENU_ABRIR: usize = 1;
 const MENU_AJUDA: usize = 2;
 const MENU_SAIR: usize = 3;
 
-// IDs de usb-portas.rc.
+// IDs de portcare.rc.
 const JANELA: u16 = 100;
 const ID_AVISO: i32 = 101;
 const ID_LISTA: i32 = 102;
@@ -134,7 +136,8 @@ struct App {
     /// Entrada do último balão, para o clique nele.
     balao: Option<u64>,
     /// Problema no cadastro ao abrir: título, texto e ícone. Espera a janela aparecer.
-    ao_mostrar: Option<(&'static str, String, PCWSTR)>,
+    /// O último item é o caminho da cópia do cadastro danificado, para o botão "Abrir a pasta".
+    ao_mostrar: Option<(&'static str, String, PCWSTR, Option<String>)>,
     /// Na ordem do arquivo.
     historico: Vec<Registro>,
     /// O arquivo do histórico não pôde ser lido ou gravado alguma vez.
@@ -310,9 +313,11 @@ struct Textos {
     erro_gravar: &'static str,
     linha_invalida: &'static str,
     linha_invalida_texto: &'static str,
+    abrir_pasta: &'static str,
     erro_cadastro: &'static str,
     erro_cadastro_texto: &'static str,
     erro_iniciar: &'static str,
+    teste_vencido: &'static str,
     erro_agora_nao: &'static str,
     // Bandeja.
     menu_abrir: &'static str,
@@ -327,7 +332,7 @@ struct Textos {
 }
 
 const PT: Textos = Textos {
-    titulo: "Entradas USB",
+    titulo: "PortCare",
     colunas: ["Entrada", "Tipo", "Agora", "Último resultado"],
     locais: ["Frente", "Atrás", "Lateral", "Outro"],
     cadastrar: "&Cadastrar entradas",
@@ -463,11 +468,13 @@ const PT: Textos = Textos {
     ja_cadastrada_texto: "Ela se chama {nome}. Plugue o pendrive em outra entrada para continuar.",
     erro_gravar: "Não foi possível salvar a entrada",
     linha_invalida: "Uma parte do cadastro estava danificada",
-    linha_invalida_texto: "O que deu para ler está na lista. Uma cópia do arquivo original foi guardada em:\n{arquivo}",
+    linha_invalida_texto: "O que deu para ler está na lista. Uma cópia do arquivo original foi guardada na pasta de dados do app.",
+    abrir_pasta: "Abrir a pasta",
     erro_cadastro: "Não foi possível ler o cadastro",
     erro_cadastro_texto: "Para não perder o que já existe, nada será gravado. Use \"Sair\" no ícone ao lado do relógio e abra o app de \
         novo.",
     erro_iniciar: "O app não conseguiu iniciar.",
+    teste_vencido: "O período de teste do PortCare terminou.\n\nA Microsoft Store vai abrir para você comprar a versão completa.",
     erro_agora_nao: "Não foi possível guardar sua escolha. O app pode perguntar de novo quando for reaberto",
     menu_abrir: "&Abrir",
     menu_ajuda: "A&juda e sobre",
@@ -482,11 +489,12 @@ const PT: Textos = Textos {
         entrada e pede um nome para ela.\n\n\
         Para testar, selecione uma entrada, escolha \"Testar entrada\" e siga as instruções.\n\n\
         Ao fechar a janela, o app continua ao lado do relógio e avisa se uma entrada cadastrada falhar.\n\n\
+        Para abrir o PortCare junto com o Windows, ligue o PortCare em Configurações > Aplicativos > Inicialização.\n\n\
         Os nomes e o histórico ficam só neste computador. Nada é enviado.",
 };
 
 const EN: Textos = Textos {
-    titulo: "USB ports",
+    titulo: "PortCare",
     colunas: ["Port", "Type", "Now", "Last result"],
     locais: ["Front", "Back", "Side", "Other"],
     cadastrar: "&Add ports",
@@ -619,11 +627,13 @@ const EN: Textos = Textos {
     ja_cadastrada_texto: "It's called {nome}. Plug the flash drive into another port to continue.",
     erro_gravar: "Couldn't save the port",
     linha_invalida: "Some of your saved ports were damaged",
-    linha_invalida_texto: "Everything that could be read is in the list. A copy of the original file was saved to:\n{arquivo}",
+    linha_invalida_texto: "Everything that could be read is in the list. A copy of the original file was saved in the app's data folder.",
+    abrir_pasta: "Open folder",
     erro_cadastro: "Couldn't read your saved ports",
     erro_cadastro_texto: "To protect them, nothing will be saved. Choose \"Exit\" in the icon next to the clock and open the app \
         again.",
     erro_iniciar: "The app couldn't start.",
+    teste_vencido: "Your PortCare trial has ended.\n\nThe Microsoft Store will open so you can buy the full version.",
     erro_agora_nao: "Couldn't save your choice. The app may ask again the next time it's opened",
     menu_abrir: "&Open",
     menu_ajuda: "&Help and about",
@@ -638,6 +648,7 @@ const EN: Textos = Textos {
         you to name it.\n\n\
         To test, select a port, choose \"Test port\" and follow the instructions.\n\n\
         When you close the window, the app stays next to the clock and tells you if a port you added fails.\n\n\
+        To open PortCare when Windows starts, turn on PortCare in Settings > Apps > Startup.\n\n\
         Your port names and history stay on this computer. Nothing is sent.",
 };
 
@@ -655,13 +666,28 @@ pub fn main() {
     }
 }
 
+/// Devolve o nome da família do pacote se o teste da loja venceu. Fora de pacote não há licença.
+// ponytail: falha na consulta dentro do pacote também libera, para não punir quem comprou.
+unsafe fn teste_vencido() -> Option<String> {
+    let mut familia = [0u16; 256];
+    let mut tamanho = familia.len() as u32;
+    if unsafe { GetCurrentPackageFamilyName(&mut tamanho, Some(PWSTR(familia.as_mut_ptr()))) } != ERROR_SUCCESS {
+        return None;
+    }
+    let licenca = StoreContext::GetDefault().ok()?.GetAppLicenseAsync().ok()?.join().ok()?;
+    // SkuStoreId vazio: pacote instalado fora da loja, roda como versão completa.
+    let da_loja = !licenca.SkuStoreId().ok()?.is_empty();
+    let vencido = da_loja && licenca.IsTrial().ok()? && !licenca.IsActive().ok()?;
+    vencido.then(|| String::from_utf16_lossy(&familia[..tamanho as usize - 1])) // o tamanho inclui o \0
+}
+
 unsafe fn rodar() -> Result<()> {
     unsafe {
         // Aberto com o Windows: só o ícone na bandeja.
         let na_bandeja = std::env::args_os().any(|a| a == "--bandeja");
         // Já está aberto? Pede para a outra cópia mostrar a janela, mesmo escondida.
         // ponytail: sem mutex; abrir duas vezes no mesmo milissegundo ainda cria duas cópias.
-        if let Ok(outra) = FindWindowW(w!("UsbPortas"), PCWSTR::null()) {
+        if let Ok(outra) = FindWindowW(w!("PortCare"), PCWSTR::null()) {
             if !na_bandeja {
                 _ = AllowSetForegroundWindow(ASFW_ANY);
                 _ = PostMessageW(Some(outra), WM_MOSTRAR, WPARAM(0), LPARAM(0));
@@ -670,8 +696,17 @@ unsafe fn rodar() -> Result<()> {
         }
 
         let t = textos();
+        if let Some(familia) = teste_vencido() {
+            // Aberto com o Windows, sai em silêncio: a loja não pode abrir sozinha toda vez.
+            if !na_bandeja {
+                MessageBoxW(None, &HSTRING::from(t.teste_vencido), &HSTRING::from(t.titulo), MB_ICONINFORMATION);
+                let loja = HSTRING::from(format!("ms-windows-store://pdp/?PFN={familia}"));
+                ShellExecuteW(None, w!("open"), &loja, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            }
+            return Ok(());
+        }
         let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| windows::core::Error::new(E_FAIL, "LOCALAPPDATA"))?;
-        let pasta = PathBuf::from(local).join("Coisa de Dev Apps").join("UsbPortas");
+        let pasta = PathBuf::from(local).join("Coisa de Dev Apps").join("PortCare");
         let cadastro = ler_entradas(&pasta);
 
         let controles =
@@ -686,7 +721,7 @@ unsafe fn rodar() -> Result<()> {
             hInstance: instancia,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
-            lpszClassName: w!("UsbPortas"),
+            lpszClassName: w!("PortCare"),
             ..Default::default()
         });
         let hwnd = CreateDialogParamW(Some(instancia), recurso(JANELA), None, Some(proc_janela), LPARAM(0))?;
@@ -704,10 +739,18 @@ unsafe fn rodar() -> Result<()> {
         };
         let bloqueado = erro.is_some();
         let ao_mostrar = if let Some(erro) = erro {
-            Some((t.erro_cadastro, format!("{}\n\n{erro}", t.erro_cadastro_texto), TD_ERROR_ICON))
+            Some((t.erro_cadastro, format!("{}\n\n{erro}", t.erro_cadastro_texto), TD_ERROR_ICON, None))
         } else if invalida {
-            let texto = t.linha_invalida_texto.replace("{arquivo}", &bak.to_string_lossy());
-            Some((t.linha_invalida, texto, TD_WARNING_ICON))
+            // No app instalado como pacote, o Windows guarda o arquivo em outra pasta: abre a real.
+            let real = std::fs::canonicalize(&bak).unwrap_or_else(|_| bak.clone());
+            let real = real.to_string_lossy();
+            // Em pasta de rede, o prefixo é \\?\UNC\ e tirar só o começo estragaria o caminho.
+            let arquivo = match real.strip_prefix(r"\\?\") {
+                Some(resto) if resto.starts_with(r"UNC\") => bak.to_string_lossy(),
+                Some(resto) => resto.into(),
+                None => real,
+            };
+            Some((t.linha_invalida, t.linha_invalida_texto.to_string(), TD_WARNING_ICON, Some(arquivo.into_owned())))
         } else {
             None
         };
@@ -950,7 +993,7 @@ unsafe extern "system" fn proc_janela(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
     1
 }
 
-/// `id` é o do ícone em usb-portas.rc.
+/// `id` é o do ícone em portcare.rc.
 unsafe fn icone_do_app(id: u16, pequeno: bool) -> HICON {
     unsafe {
         let (cx, cy) = if pequeno { (SM_CXSMICON, SM_CYSMICON) } else { (SM_CXICON, SM_CYICON) };
@@ -1107,8 +1150,17 @@ unsafe fn mostrar(hwnd: HWND) {
         {
             SendMessageW(hwnd, WM_NEXTDLGCTL, Some(WPARAM(botao.0 as usize)), Some(LPARAM(1)));
         }
-        if let Some((titulo, texto, icone)) = com_app(|app| app.ao_mostrar.take()).flatten() {
-            perguntar(hwnd, icone, titulo, &texto, &[]);
+        if let Some((titulo, texto, icone, copia)) = com_app(|app| app.ao_mostrar.take()).flatten() {
+            if let Some(copia) = copia {
+                // O primeiro botão é o padrão.
+                let botoes = [(IDOK, "OK"), (IDYES, textos().abrir_pasta)];
+                if perguntar(hwnd, icone, titulo, &texto, &botoes) == IDYES {
+                    let selecionar = HSTRING::from(format!("/select,\"{copia}\""));
+                    ShellExecuteW(Some(hwnd), w!("open"), w!("explorer.exe"), &selecionar, PCWSTR::null(), SW_SHOWNORMAL);
+                }
+            } else {
+                perguntar(hwnd, icone, titulo, &texto, &[]);
+            }
         }
         // Pode haver pergunta esperando.
         _ = PostMessageW(Some(hwnd), WM_LEITURA, WPARAM(0), LPARAM(0));
