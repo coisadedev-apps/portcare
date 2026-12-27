@@ -25,4 +25,6 @@ The app does not use cookies, accounts, ads, analytics, or third-party services.
 
 If you bought PortCare from the Microsoft Store, the purchase is processed by Microsoft under the [Microsoft Privacy Statement](https://privacy.microsoft.com/). PortCare does not receive your payment details.
 
-Questions: email igorgphotoarte@gmail.com.
+The source code is open and can be reviewed at https://github.com/coisadedev-apps/portcare.
+
+Questions: open an issue at https://github.com/coisadedev-apps/portcare/issues or email igorgphotoarte@gmail.com.

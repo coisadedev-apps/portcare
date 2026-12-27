@@ -654,6 +654,11 @@ const EN: Textos = Textos {
 
 // Português (idioma primário 0x16) se a interface do Windows estiver em português.
 fn textos() -> &'static Textos {
+    // Para as capturas da loja.
+    #[cfg(debug_assertions)]
+    if std::env::args_os().any(|a| a == "--ingles") {
+        return &EN;
+    }
     if (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 0x16 { &PT } else { &EN }
 }
 

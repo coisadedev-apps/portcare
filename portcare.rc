@@ -1,7 +1,7 @@
 #include <windows.h>
 #include <commctrl.h>
 
-// Provisório.
+// Ícone do app, também usado em packaging/Assets.
 1 ICON "assets/portcare.ico"
 // Na bandeja, depois de uma falha.
 2 ICON "assets/portcare-alerta.ico"
