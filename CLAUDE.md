@@ -24,6 +24,7 @@ Protótipo testado em um PC de mesa e um notebook (23/12/2026). Agora: versão 1
 - Protótipo e 1.0: não pedir administrador, não instalar serviço nem driver.
 - Nunca alterar nada no USB: somente leitura. O app só grava os próprios dados.
 - A lista do Windows traz entradas que não existem e a marca de USB-C pode estar errada. Só confiar no que a pessoa cadastrou.
+- USB-C no cadastro: só a pessoa marca. A opção "É USB-C (oval)" começa sempre desmarcada em uma entrada nova, e o Editar mantém o valor salvo. O conector informado pela placa nunca é mostrado nem gravado no cadastro (numa placa testada, entradas USB-A aparecem como USB-C). Só o diagnóstico mostra o valor bruto.
 - O Windows não sabe se uma entrada vazia está boa ou queimada. Nunca mostrar "funcionando" sem ter visto um dispositivo conectar nela.
 - "Provável defeito" só quando o mesmo dispositivo falha nela e funciona em outra. Nada de nota ou porcentagem de saúde.
 - Uma tarefa por vez, com o menor diff possível. Sem abstrações antecipadas.

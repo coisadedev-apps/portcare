@@ -141,6 +141,7 @@ impl Entrada<'_> {
             .any(|p| p.conector.as_ref().map_or(true, |c| c.propriedades & ACESSIVEL != 0))
     }
 
+    /// Para o diagnóstico: inclui o USB-C que a placa informa.
     pub fn tipo(&self) -> String {
         let usb = match self.versao() {
             // Sinal de que a junção não achou a outra metade.
@@ -164,8 +165,8 @@ impl Entrada<'_> {
             .map(|(_, versao)| versao)
     }
 
-    /// O que a placa informa, e ela pode errar.
-    pub fn usb_c(&self) -> bool {
+    /// O que a placa informa, e ela pode errar. Só para `tipo`, no diagnóstico.
+    fn usb_c(&self) -> bool {
         self.portas.iter().any(|p| p.conector.as_ref().is_ok_and(|c| c.propriedades & TIPO_C != 0))
     }
 

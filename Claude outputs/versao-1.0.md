@@ -30,7 +30,7 @@ São 6 tarefas, nesta ordem. Cole uma por vez no Claude Code. Cada uma compila, 
 | Quem falhou | VID zero é "não identificado" e nunca é comparado com outro. No teste guiado, depois de uma falha ou de não reagir, o app pergunta qual dispositivo foi plugado | Dois aparelhos diferentes não podem parecer o mesmo, e uma entrada morta não gera nenhum evento |
 | Interface | Win32 puro: janela com ListView agrupada por local, TaskDialog para perguntas | Mesma regra do KeyPause, e leitor de tela e teclado já funcionam |
 | Entrada | Um conjunto de portas (identificador do protótipo), com nome e local dados pela pessoa | Resolve a entrada dividida e as fantasmas |
-| Tipo | 2.0 ou 3.x vem da leitura. USB-C é uma caixa que a pessoa confirma, já marcada conforme a placa | A marca da placa errou no PC de mesa |
+| Tipo | 2.0 ou 3.x vem da leitura. USB-C é uma caixa que só a pessoa marca, e começa sempre desmarcada | A marca da placa errou no PC de mesa |
 | Regras | Em `src/motor.rs`, sem nada do Windows. Recebe leituras com horário e devolve eventos | `cargo test` roda no Fedora |
 | Leitura | Ao receber `WM_DEVICECHANGE`, ler a cada 250 ms por 5 s. Durante cadastro e teste, ler a cada 250 ms o tempo todo. Fora disso, não ler | Pega quedas rápidas sem consultar o USB o dia inteiro |
 | Segundo plano | Fechar a janela deixa o app na bandeja. "Sair" fica no menu | Falha que vai e volta só aparece se o app estiver aberto |

@@ -1760,7 +1760,8 @@ unsafe fn cadastrar_porta(hwnd: HWND, porta: &str, fixo: Option<usize>) {
             detalhe: format!("{texto}\n\n{leitura}"),
             nome: String::new(),
             local: 0,
-            usb_c: fisica.usb_c(),
+            // A placa erra: só a pessoa marca.
+            usb_c: false,
             cancelar,
         };
         let locais = fisica.portas.iter().map(|p| p.local.clone()).collect();
