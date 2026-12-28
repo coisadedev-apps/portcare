@@ -8,9 +8,15 @@
   <a href="README.md">English</a> · <b>Português</b>
 </p>
 
+<p align="center">
+  <a href="https://apps.microsoft.com/detail/9PPB6R9W4VZR">
+    <img src="https://get.microsoft.com/images/pt-br%20dark.svg" width="200" alt="Baixar na Microsoft Store">
+  </a>
+</p>
+
 App pequeno para Windows que ajuda a descobrir quais entradas USB falham.
 
-Você dá um nome a cada entrada USB, como "frente, esquerda". O app guarda o que funcionou e o que falhou em cada uma. A versão da Microsoft Store está a caminho.
+Você dá um nome a cada entrada USB, como "frente, esquerda". O app guarda o que funcionou e o que falhou em cada uma. A versão da Microsoft Store tem teste grátis de 7 dias.
 
 - **Cadastro guiado:** plugue um pendrive em uma entrada de cada vez. O app encontra a entrada e pede um nome para ela.
 - **Teste passo a passo:** escolha uma entrada, plugue algo e veja o resultado.

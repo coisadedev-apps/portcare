@@ -8,9 +8,15 @@
   <b>English</b> · <a href="README.pt-BR.md">Português</a>
 </p>
 
+<p align="center">
+  <a href="https://apps.microsoft.com/detail/9PPB6R9W4VZR">
+    <img src="https://get.microsoft.com/images/en-us%20dark.svg" width="200" alt="Get it from Microsoft">
+  </a>
+</p>
+
 Small Windows app that helps you find out which USB ports fail.
 
-You give each USB port a name, like "front, left". The app keeps track of what worked and what failed in each one. The Microsoft Store version is on its way.
+You give each USB port a name, like "front, left". The app keeps track of what worked and what failed in each one. The Microsoft Store version has a free 7-day trial.
 
 - **Guided setup:** plug a flash drive into one port at a time. The app finds the port and asks you to name it.
 - **Step-by-step test:** choose a port, plug something in and see the result.
